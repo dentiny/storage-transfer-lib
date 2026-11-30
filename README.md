@@ -2,7 +2,7 @@
 
 A Rust library for copying files between S3-compatible buckets and local filesystem directories using Apache OpenDAL. It preserves relative paths, streams data in bounded chunks, and verifies the destination with SHA-256 and supported metadata before counting a file as copied.
 
-The engine recursively lists file objects into a bounded queue. S3 and local transfers use the same producer, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes, verification, and retries.
+The engine recursively lists file objects into a bounded queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes, verification, and retries.
 
 ## Setup
 
@@ -118,31 +118,25 @@ streaming buffer, cancellation, progress, and JSONL report APIs. Either endpoint
 can be replaced by an S3 operator from the example above. `BucketProducer` and
 `copy_object` also accept local operators.
 
-Only regular files are transferred; empty directories and filesystem attributes
-such as permissions, ownership and timestamps are not preserved. Local destinations
-omit unsupported S3 content headers (content type, encoding, disposition and cache
-control). User metadata is copied and verified when the destination supports it
-(OpenDAL uses extended attributes on Unix). S3-to-S3 metadata requirements remain
-unchanged. Reports keep `path` relative and use absolute filesystem paths for local
-`source_path` and `destination_path`; S3 paths remain bucket-relative keys.
+The engine uses `Operator` for all listing, stat, reads and writes. Backend
+capabilities determine which conditional requests and metadata fields are used.
+The source needs listing, stat and reads; the destination needs stat, reads,
+streaming writes and create-only writes. No backend-name allowlist is applied.
+When conditional reads are supported, the engine uses ETags. Otherwise it compares
+size and available modification-time/ETag metadata around copying and verification.
+Only destination-supported metadata is written and verified. Reports keep `path`
+relative and use absolute filesystem paths for local endpoints; S3 paths remain
+bucket-relative keys.
 
-Use separate, non-overlapping local roots. The engine rejects equal or nested
-local roots. OpenDAL's `Fs` builder creates missing roots; check that your source
-directory exists before constructing its operator. Keep local trees stable during
-the transfer: files have no ETag or conditional reads, so the engine checks size
-and modification time before and after copying and checks the destination again
-after SHA-256 verification. These checks are best effort, not filesystem snapshots.
-Use regular files in trusted directories. Listing rejects symlinks (including
-directory and dangling links) and special files. Copying also rejects symlinks in
-either endpoint's path. These checks assume a stable tree; they do not provide
-race-free filesystem confinement against concurrent directory replacement.
-
-Local enumeration inspects native directory entries before OpenDAL can normalize
-them or follow links. Directory names such as `folder ` keep their spaces in file
-paths. File paths that OpenDAL cannot preserve (including leading/trailing
-whitespace and non-UTF-8 names) fail explicitly instead of being silently skipped.
-The queue and copy pipeline are shared with S3; local traversal retains one open
-directory per nesting level.
+The caller supplies stable, non-overlapping roots. The engine does not infer
+storage identity or compare directory overlap. OpenDAL's `Fs` builder creates
+missing roots; check that your source exists before building its operator.
+Hard links and symbolic links receive no special handling. Link behavior and path
+normalization follow the configured OpenDAL backend. For local transfers, use
+ordinary UTF-8 names without leading/trailing whitespace: OpenDAL 0.59.5 can
+normalize such directory names and silently omit their contents during listing.
+Empty directories and filesystem attributes such as permissions, ownership and
+timestamps are not preserved.
 
 Local writes use create-only semantics and fail if a destination file already
 exists. Use `Fs` without `atomic_write_dir`: OpenDAL 0.59.5's temporary-file rename

@@ -1,6 +1,4 @@
-use std::path::{Component, Path, PathBuf};
-
-use opendal::raw::{new_std_io_error, normalize_path};
+use opendal::raw::normalize_path;
 use opendal::{Capability, Metadata, MetadataBuilder, Operator};
 
 use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
@@ -13,18 +11,7 @@ pub(crate) fn validate_copy(
 ) -> Result<()> {
     validate_object(task)?;
     validate_operators(source, destination)?;
-    if (source.info().scheme() == "fs" || destination.info().scheme() == "fs")
-        && task.path.split('/').any(|part| matches!(part, "." | ".."))
-    {
-        return Err(Error::Unsupported(
-            "local paths must not contain dot components".into(),
-        ));
-    }
-    validate_object_size(
-        task.metadata.content_length(),
-        destination.info().capability(),
-        destination.info().scheme() == "s3",
-    )
+    validate_object_size(task.metadata.content_length(), destination)
 }
 
 pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Result<()> {
@@ -38,28 +25,20 @@ pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Re
 }
 
 fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
-    validate_backends(source, destination)?;
     let read = source.info().capability();
     let write = destination.info().capability();
-    if (source.info().scheme() != "fs" && (!read.read_with_if_match || !read.stat_with_if_match))
-        || !read.read
+    if !read.read
         || !read.stat
         || !write.write
+        || !write.read
+        || !write.stat
         || !write.write_with_if_not_exists
     {
         return Err(Error::Unsupported(
-            "conditional S3 source reads and create-only writes are required".into(),
+            "source must support stat/read and destination must support stat/read and create-only writes".into(),
         ));
     }
-    validate_multipart(write)?;
-    if !write.stat
-        || !write.read
-        || (destination.info().scheme() != "fs" && !write.read_with_if_match)
-    {
-        return Err(Error::Unsupported(
-            "destination must support conditional reads for verification".into(),
-        ));
-    }
+    validate_writer(write)?;
     Ok(())
 }
 
@@ -79,59 +58,7 @@ pub(crate) fn validate_key(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn validate_local_path(
-    operator: &Operator,
-    path: &str,
-    must_exist: bool,
-) -> Result<()> {
-    if operator.info().scheme() != "fs" {
-        return Ok(());
-    }
-    let mut absolute = PathBuf::from(operator.info().root());
-    for component in Path::new(path).components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(Error::UnsupportedEntry(path.into()));
-        }
-        absolute.push(component);
-        match tokio::fs::symlink_metadata(&absolute).await {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(Error::UnsupportedEntry(path.into()));
-            }
-            Ok(_) => {}
-            Err(error) if !must_exist && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(());
-            }
-            Err(error) => return Err(new_std_io_error(error).into()),
-        }
-    }
-    Ok(())
-}
-
-fn validate_backends(source: &Operator, destination: &Operator) -> Result<()> {
-    if !matches!(source.info().scheme(), "s3" | "fs")
-        || !matches!(destination.info().scheme(), "s3" | "fs")
-    {
-        return Err(Error::Unsupported(
-            "only S3-compatible buckets and local filesystem directories are supported".into(),
-        ));
-    }
-    if source.info().scheme() == "fs" && destination.info().scheme() == "fs" {
-        // Fs canonicalizes its roots when the operators are built. Overlap would
-        // let recursive listing discover files created by this transfer.
-        let source_root = source.info().root();
-        let destination_root = destination.info().root();
-        let source_path = std::path::Path::new(&source_root);
-        let destination_path = std::path::Path::new(&destination_root);
-        if source_path.starts_with(destination_path) || destination_path.starts_with(source_path) {
-            return Err(Error::Unsupported(
-                "local directory roots must not overlap".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_multipart(write: Capability) -> Result<()> {
+fn validate_writer(write: Capability) -> Result<()> {
     if !write.write_can_multi
         || !write.write_can_empty
         || write
@@ -142,14 +69,17 @@ fn validate_multipart(write: Capability) -> Result<()> {
             .is_some_and(|max| COPY_BUFFER_SIZE > max)
     {
         return Err(Error::Unsupported(
-            "destination cannot use the configured multipart buffer size".into(),
+            "destination cannot stream with the configured buffer size".into(),
         ));
     }
     Ok(())
 }
 
-fn validate_object_size(size: u64, write: Capability, multipart: bool) -> Result<()> {
-    let part_limit = if multipart {
+fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
+    let write = destination.info().capability();
+    // OpenDAL's capability does not expose a multipart count limit. Retain the
+    // existing S3 preflight bound instead of failing after 10,000 uploads.
+    let part_limit = if destination.info().scheme() == "s3" {
         COPY_BUFFER_SIZE as u64 * MAX_COPY_PARTS
     } else {
         u64::MAX
@@ -171,13 +101,19 @@ fn validate_object_size(size: u64, write: Capability, multipart: bool) -> Result
 pub(crate) fn validate_source<'a>(
     metadata: &'a Metadata,
     task: &ObjectTask,
-    local: bool,
+    conditional: bool,
 ) -> Result<Option<&'a str>> {
-    if !metadata.is_file() || metadata.content_length() != task.metadata.content_length() {
+    if !metadata.is_file()
+        || metadata.content_length() != task.metadata.content_length()
+        || task
+            .metadata
+            .etag()
+            .is_some_and(|etag| metadata.etag() != Some(etag))
+    {
         return Err(Error::SourceChanged(task.path.clone()));
     }
-    if local {
-        validate_local_snapshot(&task.metadata, metadata, &task.path)?;
+    if !conditional {
+        validate_snapshot(&task.metadata, metadata, &task.path)?;
         return Ok(None);
     }
     metadata
@@ -189,100 +125,60 @@ pub(crate) fn validate_source<'a>(
         })
 }
 
-// Local files have no conditional range reads. Compare size and modification
-// time before and after streaming; callers must keep local trees quiescent.
-pub(crate) fn validate_local_snapshot(
-    expected: &Metadata,
-    actual: &Metadata,
-    path: &str,
-) -> Result<()> {
+// Without conditional reads, compare the available revision metadata around
+// streaming. Callers must keep source data stable; this is not a snapshot.
+pub(crate) fn validate_snapshot(expected: &Metadata, actual: &Metadata, path: &str) -> Result<()> {
     if !actual.is_file()
         || actual.content_length() != expected.content_length()
-        || expected.last_modified().is_none()
-        || actual.last_modified() != expected.last_modified()
+        || (expected.last_modified().is_some()
+            && actual.last_modified() != expected.last_modified())
+        || (expected.etag().is_some() && actual.etag() != expected.etag())
     {
         return Err(Error::SourceChanged(path.into()));
     }
     Ok(())
 }
 
-// Decide once which metadata will be written and verified. S3 requires full
-// preservation; local files omit fields their backend cannot store.
-pub(crate) fn prepare_metadata(
-    metadata: &Metadata,
-    capability: Capability,
-    local: bool,
-) -> Result<Metadata> {
+// Write and verify only metadata the destination advertises support for.
+pub(crate) fn prepare_metadata(metadata: &Metadata, capability: Capability) -> Metadata {
     let mut copied = MetadataBuilder::file(metadata.content_length());
-    if let Some(value) = metadata_field(
-        metadata.content_type(),
-        capability.write_with_content_type,
-        local,
-        "content type",
-    )? {
+    if capability.write_with_content_type
+        && let Some(value) = metadata.content_type()
+    {
         copied.content_type(value);
     }
-    if let Some(value) = metadata_field(
-        metadata.content_encoding(),
-        capability.write_with_content_encoding,
-        local,
-        "content encoding",
-    )? {
+    if capability.write_with_content_encoding
+        && let Some(value) = metadata.content_encoding()
+    {
         copied.content_encoding(value);
     }
-    if let Some(value) = metadata_field(
-        metadata.content_disposition(),
-        capability.write_with_content_disposition,
-        local,
-        "content disposition",
-    )? {
+    if capability.write_with_content_disposition
+        && let Some(value) = metadata.content_disposition()
+    {
         copied.content_disposition(value);
     }
-    if let Some(value) = metadata_field(
-        metadata.cache_control(),
-        capability.write_with_cache_control,
-        local,
-        "cache control",
-    )? {
+    if capability.write_with_cache_control
+        && let Some(value) = metadata.cache_control()
+    {
         copied.cache_control(value);
     }
-    if let Some(values) = metadata_field(
-        metadata.user_metadata(),
-        capability.write_with_user_metadata,
-        local,
-        "user metadata",
-    )? {
+    if capability.write_with_user_metadata
+        && let Some(values) = metadata.user_metadata()
+    {
         copied.user_metadata(
             values
                 .into_iter()
                 .map(|(key, value)| (key.to_owned(), value.to_owned())),
         );
     }
-    Ok(copied.build())
-}
-
-fn metadata_field<T>(
-    value: Option<T>,
-    supported: bool,
-    local: bool,
-    name: &str,
-) -> Result<Option<T>> {
-    if supported {
-        Ok(value)
-    } else if value.is_some() && !local {
-        Err(Error::Unsupported(format!(
-            "destination cannot preserve {name}"
-        )))
-    } else {
-        Ok(None)
-    }
+    copied.build()
 }
 
 pub(crate) fn validate_destination<'a>(
     source: &Metadata,
     destination: &'a Metadata,
     path: &str,
-    local: bool,
+    conditional: bool,
 ) -> Result<Option<&'a str>> {
     if !destination.is_file() || destination.content_length() != source.content_length() {
         return Err(Error::VerificationFailed(path.into()));
@@ -308,7 +204,7 @@ pub(crate) fn validate_destination<'a>(
             }
         }
     }
-    if local {
+    if !conditional {
         return Ok(None);
     }
     destination

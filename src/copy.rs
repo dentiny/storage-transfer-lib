@@ -6,8 +6,7 @@ use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{
-    prepare_metadata, validate_config, validate_copy, validate_local_path, validate_local_snapshot,
-    validate_source,
+    prepare_metadata, validate_config, validate_copy, validate_snapshot, validate_source,
 };
 use crate::verify::verify_object;
 use crate::{
@@ -40,11 +39,11 @@ pub(crate) async fn copy_prepared(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     validate_copy(source, destination, task)?;
-    validate_local_path(source, &task.path, true).await?;
-    validate_local_path(destination, &task.path, false).await?;
     let mut stat = source.stat_with(&task.path);
-    let local_source = source.info().scheme() == "fs";
-    if !local_source && let Some(etag) = task.metadata.etag() {
+    let source_capability = source.info().capability();
+    if source_capability.stat_with_if_match
+        && let Some(etag) = task.metadata.etag()
+    {
         stat = stat.if_match(etag);
     }
     let metadata = tokio::select! {
@@ -52,10 +51,9 @@ pub(crate) async fn copy_prepared(
         _ = cancellation.cancelled() => return Err(Error::Cancelled),
         result = stat => result?,
     };
-    let etag = validate_source(&metadata, task, local_source)?;
+    let etag = validate_source(&metadata, task, source_capability.read_with_if_match)?;
     let capability = destination.info().capability();
-    let copied_metadata =
-        prepare_metadata(&metadata, capability, destination.info().scheme() == "fs")?;
+    let copied_metadata = prepare_metadata(&metadata, capability);
     let mut reader = source
         .reader_with(&task.path)
         .chunk(COPY_BUFFER_SIZE)
@@ -72,11 +70,10 @@ pub(crate) async fn copy_prepared(
         Err(error) => return abort(&mut writer, error).await,
     };
 
-    if local_source {
+    if !source_capability.read_with_if_match {
         let unchanged = async {
-            validate_local_path(source, &task.path, true).await?;
             let current = source.stat(&task.path).await?;
-            validate_local_snapshot(&metadata, &current, &task.path)
+            validate_snapshot(&metadata, &current, &task.path)
         }
         .await;
         if let Err(error) = unchanged {

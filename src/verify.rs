@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
-use crate::validation::{validate_destination, validate_local_path};
+use crate::validation::{validate_destination, validate_snapshot};
 use crate::{CancellationToken, Error, Result};
 
 pub(crate) async fn verify_object(
@@ -17,10 +17,9 @@ pub(crate) async fn verify_object(
         biased;
         _ = cancellation.cancelled() => Err(Error::Cancelled),
         result = async {
-            validate_local_path(destination, path, true).await?;
             let metadata = destination.stat(path).await?;
-            let local = destination.info().scheme() == "fs";
-            let etag = validate_destination(source, &metadata, path, local)?;
+            let conditional = destination.info().capability().read_with_if_match;
+            let etag = validate_destination(source, &metadata, path, conditional)?;
             let mut reader = destination.reader_with(path).chunk(COPY_BUFFER_SIZE).concurrent(1);
             if let Some(etag) = etag {
                 reader = reader.if_match(etag);
@@ -39,9 +38,9 @@ pub(crate) async fn verify_object(
             }
             let actual: Sha256Digest = hash.finalize().into();
             if actual != expected { return Err(Error::VerificationFailed(path.into())); }
-            if local {
+            if !conditional {
                 let current = destination.stat(path).await?;
-                crate::validation::validate_local_snapshot(&metadata, &current, path)
+                validate_snapshot(&metadata, &current, path)
                     .map_err(|_| Error::VerificationFailed(path.into()))?;
             }
             Ok(())
