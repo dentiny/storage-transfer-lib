@@ -11,9 +11,17 @@ pub(crate) fn validate_copy(
 ) -> Result<()> {
     validate_object(task)?;
     validate_operators(source, destination)?;
+    if (source.info().scheme() == "fs" || destination.info().scheme() == "fs")
+        && task.path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return Err(Error::Unsupported(
+            "local paths must not contain dot components".into(),
+        ));
+    }
     validate_object_size(
         task.metadata.content_length(),
         destination.info().capability(),
+        destination.info().scheme() == "s3",
     )
 }
 
@@ -21,19 +29,31 @@ pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Re
     validate_operators(source, destination)?;
     if !source.info().capability().list {
         return Err(Error::Unsupported(
-            "source must support bucket listing".into(),
+            "source must support recursive listing".into(),
         ));
     }
     Ok(())
 }
 
 fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
-    validate_buckets(source, destination)?;
+    validate_backends(source, destination)?;
     let read = source.info().capability();
     let write = destination.info().capability();
-    validate_conditions(read, write)?;
+    if (source.info().scheme() != "fs" && (!read.read_with_if_match || !read.stat_with_if_match))
+        || !read.read
+        || !read.stat
+        || !write.write
+        || !write.write_with_if_not_exists
+    {
+        return Err(Error::Unsupported(
+            "conditional S3 source reads and create-only writes are required".into(),
+        ));
+    }
     validate_multipart(write)?;
-    if !write.stat || !write.read_with_if_match {
+    if !write.stat
+        || !write.read
+        || (destination.info().scheme() != "fs" && !write.read_with_if_match)
+    {
         return Err(Error::Unsupported(
             "destination must support conditional reads for verification".into(),
         ));
@@ -53,20 +73,26 @@ fn validate_object(task: &ObjectTask) -> Result<()> {
     Ok(())
 }
 
-fn validate_buckets(source: &Operator, destination: &Operator) -> Result<()> {
-    if source.info().scheme() != "s3" || destination.info().scheme() != "s3" {
+fn validate_backends(source: &Operator, destination: &Operator) -> Result<()> {
+    if !matches!(source.info().scheme(), "s3" | "fs")
+        || !matches!(destination.info().scheme(), "s3" | "fs")
+    {
         return Err(Error::Unsupported(
-            "only S3-compatible buckets are supported".into(),
+            "only S3-compatible buckets and local filesystem directories are supported".into(),
         ));
     }
-    Ok(())
-}
-
-fn validate_conditions(read: Capability, write: Capability) -> Result<()> {
-    if !read.read_with_if_match || !read.stat_with_if_match || !write.write_with_if_not_exists {
-        return Err(Error::Unsupported(
-            "conditional source reads and create-only writes are required".into(),
-        ));
+    if source.info().scheme() == "fs" && destination.info().scheme() == "fs" {
+        // Fs canonicalizes its roots when the operators are built. Overlap would
+        // let recursive listing discover files created by this transfer.
+        let source_root = source.info().root();
+        let destination_root = destination.info().root();
+        let source_path = std::path::Path::new(&source_root);
+        let destination_path = std::path::Path::new(&destination_root);
+        if source_path.starts_with(destination_path) || destination_path.starts_with(source_path) {
+            return Err(Error::Unsupported(
+                "local directory roots must not overlap".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -88,8 +114,13 @@ fn validate_multipart(write: Capability) -> Result<()> {
     Ok(())
 }
 
-fn validate_object_size(size: u64, write: Capability) -> Result<()> {
-    let max_size = (COPY_BUFFER_SIZE as u64 * MAX_COPY_PARTS).min(
+fn validate_object_size(size: u64, write: Capability, multipart: bool) -> Result<()> {
+    let part_limit = if multipart {
+        COPY_BUFFER_SIZE as u64 * MAX_COPY_PARTS
+    } else {
+        u64::MAX
+    };
+    let max_size = part_limit.min(
         write
             .write_total_max_size
             .map(|size| size as u64)
@@ -103,16 +134,42 @@ fn validate_object_size(size: u64, write: Capability) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_source<'a>(metadata: &'a Metadata, task: &ObjectTask) -> Result<&'a str> {
+pub(crate) fn validate_source<'a>(
+    metadata: &'a Metadata,
+    task: &ObjectTask,
+    local: bool,
+) -> Result<Option<&'a str>> {
     if !metadata.is_file() || metadata.content_length() != task.metadata.content_length() {
         return Err(Error::SourceChanged(task.path.clone()));
+    }
+    if local {
+        validate_local_snapshot(&task.metadata, metadata, &task.path)?;
+        return Ok(None);
     }
     metadata
         .etag()
         .filter(|etag| !etag.is_empty())
+        .map(Some)
         .ok_or_else(|| {
             Error::Unsupported("source must provide an ETag for conditional range reads".into())
         })
+}
+
+// Local files have no conditional range reads. Compare size and modification
+// time before and after streaming; callers must keep local trees quiescent.
+pub(crate) fn validate_local_snapshot(
+    expected: &Metadata,
+    actual: &Metadata,
+    path: &str,
+) -> Result<()> {
+    if !actual.is_file()
+        || actual.content_length() != expected.content_length()
+        || expected.last_modified().is_none()
+        || actual.last_modified() != expected.last_modified()
+    {
+        return Err(Error::SourceChanged(path.into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_metadata(metadata: &Metadata, capability: Capability) -> Result<()> {
@@ -156,24 +213,42 @@ pub(crate) fn validate_destination<'a>(
     source: &Metadata,
     destination: &'a Metadata,
     path: &str,
-) -> Result<&'a str> {
+    capability: Capability,
+    local: bool,
+) -> Result<Option<&'a str>> {
     if !destination.is_file() || destination.content_length() != source.content_length() {
         return Err(Error::VerificationFailed(path.into()));
     }
-    for (expected, actual) in [
-        (source.content_type(), destination.content_type()),
-        (source.content_encoding(), destination.content_encoding()),
+    for (expected, actual, supported) in [
+        (
+            source.content_type(),
+            destination.content_type(),
+            capability.write_with_content_type,
+        ),
+        (
+            source.content_encoding(),
+            destination.content_encoding(),
+            capability.write_with_content_encoding,
+        ),
         (
             source.content_disposition(),
             destination.content_disposition(),
+            capability.write_with_content_disposition,
         ),
-        (source.cache_control(), destination.cache_control()),
+        (
+            source.cache_control(),
+            destination.cache_control(),
+            capability.write_with_cache_control,
+        ),
     ] {
-        if expected.is_some() && expected != actual {
+        if supported && expected.is_some() && expected != actual {
             return Err(Error::VerificationFailed(path.into()));
         }
     }
-    if let Some(expected) = source.user_metadata() {
+    if let Some(expected) = source
+        .user_metadata()
+        .filter(|_| capability.write_with_user_metadata)
+    {
         let actual = destination.user_metadata();
         for (key, value) in expected {
             if actual.as_ref().and_then(|values| values.get(key)) != Some(value) {
@@ -181,9 +256,13 @@ pub(crate) fn validate_destination<'a>(
             }
         }
     }
+    if local {
+        return Ok(None);
+    }
     destination
         .etag()
         .filter(|etag| !etag.is_empty())
+        .map(Some)
         .ok_or_else(|| Error::VerificationFailed(path.into()))
 }
 

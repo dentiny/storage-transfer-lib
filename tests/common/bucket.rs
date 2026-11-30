@@ -69,6 +69,7 @@ pub struct TestBucket {
     pub read_started: Arc<Notify>,
     source_prefix: String,
     destination_prefix: String,
+    metadata: bool,
 }
 
 impl TestBucket {
@@ -94,6 +95,7 @@ impl TestBucket {
             read_started: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
+            metadata: true,
         }
     }
 
@@ -107,7 +109,12 @@ impl TestBucket {
         self
     }
 
-    fn operators(&self) -> (Operator, Operator) {
+    pub fn without_metadata(mut self) -> Self {
+        self.metadata = false;
+        self
+    }
+
+    pub fn operators(&self) -> (Operator, Operator) {
         let operator = |bucket, prefix: &str| {
             Operator::new(
                 S3::default()
@@ -278,8 +285,10 @@ impl TestBucket {
         response
             .headers_mut()
             .insert("content-length", self.sizes[index].into());
-        for (name, value) in METADATA {
-            response.headers_mut().insert(name, value.parse().unwrap());
+        if self.metadata {
+            for (name, value) in METADATA {
+                response.headers_mut().insert(name, value.parse().unwrap());
+            }
         }
         response
     }
@@ -362,7 +371,7 @@ impl TestBucket {
             assert_eq!(part, object.parts + 1);
             object.parts += 1;
         } else {
-            Self::check_metadata(request);
+            self.check_metadata(request);
             if let Some(response) = Self::collision(request, object) {
                 return response;
             }
@@ -401,9 +410,13 @@ impl TestBucket {
         )
     }
 
-    fn check_metadata(request: &Request<Buffer>) {
+    fn check_metadata(&self, request: &Request<Buffer>) {
         for (name, value) in METADATA {
-            assert_eq!(request.headers()[name], value);
+            if self.metadata {
+                assert_eq!(request.headers()[name], value);
+            } else {
+                assert!(request.headers().get(name).is_none());
+            }
         }
     }
 
@@ -496,7 +509,7 @@ impl HttpTransport for TestBucket {
                 self.write(index.parse().unwrap(), &request, None)
             }
             (&Method::POST, ["", "destination", "objects", _], [("uploads", "")]) => {
-                Self::check_metadata(&request);
+                self.check_metadata(&request);
                 Self::response(
                     StatusCode::OK,
                     "<InitiateMultipartUploadResult><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>",

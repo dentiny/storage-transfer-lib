@@ -1,8 +1,8 @@
 # storage-transfer-lib
 
-A Rust library for copying objects from one S3-compatible bucket to another using Apache OpenDAL. It preserves object keys, streams data in bounded chunks, and verifies the destination with SHA-256 and supported metadata before counting an object as copied.
+A Rust library for copying files between S3-compatible buckets and local filesystem directories using Apache OpenDAL. It preserves relative paths, streams data in bounded chunks, and verifies the destination with SHA-256 and supported metadata before counting a file as copied.
 
-The engine recursively lists file objects into a bounded queue. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes, verification, and retries.
+The engine recursively lists file objects into a bounded queue. S3 and local transfers use the same producer, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes, verification, and retries.
 
 ## Setup
 
@@ -86,6 +86,62 @@ async fn main() -> Result<(), Box<dyn Error>> {
 Run your application with `cargo run --release`. `transfer.jsonl` must not already exist. Use a new report path for each run. For a transfer without a report, call `engine.run(&cancellation).await` instead.
 
 Ctrl+C requests cancellation and waits for the engine to finish its best-effort cleanup. Completed objects remain in place. Active write/close operations can take time to finish under the configured timeout and retry policy. Cleanup errors are ignored and the first task error is returned. Dropping the transfer future or terminating the process cannot guarantee cleanup of unfinished multipart uploads.
+
+## Copy local folders
+
+Enable OpenDAL's `services-fs` feature in your application to build local operators:
+
+```toml
+opendal = { version = "0.59.5", default-features = false, features = ["services-fs", "executors-tokio"] }
+```
+
+Pass `Fs` operators to the same `TransferEngine` API:
+
+```rust
+use opendal::{services::Fs, Operator};
+use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source = Operator::new(Fs::default().root("/data/input"))?;
+    let destination = Operator::new(Fs::default().root("/data/output"))?;
+    let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
+    let summary = engine.run(&CancellationToken::new()).await?;
+    println!("Copied {} files ({} bytes)", summary.copied_objects, summary.copied_bytes);
+    Ok(())
+}
+```
+
+`/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Local-to-local,
+local-to-S3, and S3-to-local transfers all use the same bounded queue, 8 MiB
+streaming buffer, cancellation, progress, and JSONL report APIs. Either endpoint
+can be replaced by an S3 operator from the example above. `BucketProducer` and
+`copy_object` also accept local operators.
+
+Only regular files are transferred; empty directories and filesystem attributes
+such as permissions, ownership and timestamps are not preserved. Local destinations
+omit unsupported S3 content headers (content type, encoding, disposition and cache
+control). User metadata is copied and verified when the destination supports it
+(OpenDAL uses extended attributes on Unix). S3-to-S3 metadata requirements remain
+unchanged. Reports keep `path` relative and use absolute filesystem paths for local
+`source_path` and `destination_path`; S3 paths remain bucket-relative keys.
+
+Use separate, non-overlapping local roots. The engine rejects equal or nested
+local roots. OpenDAL's `Fs` builder creates missing roots; check that your source
+directory exists before constructing its operator. Keep local trees stable during
+the transfer: files have no ETag or conditional reads, so the engine checks size
+and modification time before and after copying and checks the destination again
+after SHA-256 verification. These checks are best effort, not filesystem snapshots.
+Use regular files in trusted directories; symlinks and special files are not
+supported.
+
+Local writes use create-only semantics and fail if a destination file already
+exists. Use `Fs` without `atomic_write_dir`: OpenDAL 0.59.5's temporary-file rename
+mode cannot guarantee create-only publication when another writer races the
+transfer. Without that option, a failed or cancelled write can leave a partial
+local file, which is never counted as copied. Inspect and remove incomplete files
+before retrying. Keep report files outside the source tree so listing does not
+include a growing report.
 
 ## Configuration
 

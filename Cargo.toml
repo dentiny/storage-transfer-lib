@@ -4,7 +4,7 @@ version = "0.1.2"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
-description = "Bounded bucket-to-bucket transfers using Apache OpenDAL"
+description = "Bounded S3 and local directory transfers using Apache OpenDAL"
 repository = "https://github.com/dentiny/storage-transfer-lib"
 readme = "README.md"
 keywords = ["storage", "opendal", "oci", "s3", "transfer"]
@@ -13,7 +13,7 @@ categories = ["filesystem", "asynchronous"]
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http = "1.5.0"
-opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "http-transport-reqwest-rustls", "services-s3", "layers-retry", "layers-timeout"] }
+opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "http-transport-reqwest-rustls", "services-s3", "services-fs", "layers-retry", "layers-timeout"] }
 tokio = { version = "1.53.3", features = ["sync", "macros", "rt", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 

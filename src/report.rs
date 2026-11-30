@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use opendal::Operator;
 use serde::Serialize;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
@@ -43,13 +44,13 @@ impl Report {
         &self,
         task: &ObjectTask,
         result: &Result<()>,
-        source_root: &str,
-        destination_root: &str,
+        source: &Operator,
+        destination: &Operator,
     ) -> Result<()> {
         self.append(&Record::Object {
             path: &task.path,
-            source_path: format!("{}{}", source_root.trim_start_matches('/'), task.path),
-            destination_path: format!("{}{}", destination_root.trim_start_matches('/'), task.path),
+            source_path: full_path(source, &task.path),
+            destination_path: full_path(destination, &task.path),
             bytes: task.metadata.content_length(),
             status: result.as_ref().err().map_or("copied", status),
             error: result.as_ref().err().map(ToString::to_string),
@@ -77,6 +78,16 @@ impl Report {
         file.write_all(&bytes).await.map_err(Error::Report)?;
         file.flush().await.map_err(Error::Report)
     }
+}
+
+fn full_path(operator: &Operator, path: &str) -> String {
+    let root = operator.info().root();
+    let root = if operator.info().scheme() == "fs" {
+        root.as_str()
+    } else {
+        root.trim_start_matches('/')
+    };
+    format!("{root}{path}")
 }
 
 fn status(error: &Error) -> &'static str {
