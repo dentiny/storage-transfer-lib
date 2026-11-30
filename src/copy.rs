@@ -6,7 +6,8 @@ use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{
-    validate_config, validate_copy, validate_local_snapshot, validate_metadata, validate_source,
+    validate_config, validate_copy, validate_local_path, validate_local_snapshot,
+    validate_metadata, validate_source,
 };
 use crate::verify::verify_object;
 use crate::{
@@ -39,6 +40,8 @@ pub(crate) async fn copy_prepared(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     validate_copy(source, destination, task)?;
+    validate_local_path(source, &task.path, true).await?;
+    validate_local_path(destination, &task.path, false).await?;
     let mut stat = source.stat_with(&task.path);
     let local_source = source.info().scheme() == "fs";
     if !local_source && let Some(etag) = task.metadata.etag() {
@@ -72,6 +75,7 @@ pub(crate) async fn copy_prepared(
 
     if local_source {
         let unchanged = async {
+            validate_local_path(source, &task.path, true).await?;
             let current = source.stat(&task.path).await?;
             validate_local_snapshot(&metadata, &current, &task.path)
         }

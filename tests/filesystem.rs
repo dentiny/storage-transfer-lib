@@ -208,17 +208,72 @@ async fn empty_folders_and_cancelled_transfers_copy_no_files() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn symlink_metadata_does_not_silently_count_as_a_successful_copy() {
+async fn rejects_symlink_files_even_when_timestamps_match() {
     let source_dir = tempfile::tempdir().unwrap();
     let destination_dir = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
-    std::os::unix::fs::symlink(outside.path(), source_dir.path().join("link")).unwrap();
-    let mut engine = TransferEngine::new(
-        local(source_dir.path()),
-        local(destination_dir.path()),
-        config(),
-    )
-    .unwrap();
-    let result = engine.run(&CancellationToken::new()).await;
-    assert!(result.is_err(), "{result:?}");
+    std::fs::write(outside.path(), b"outside source root").unwrap();
+    let link = source_dir.path().join("link");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    outside
+        .as_file()
+        .set_modified(std::fs::symlink_metadata(link).unwrap().modified().unwrap())
+        .unwrap();
+    let source = local(source_dir.path());
+    let destination = local(destination_dir.path());
+    let task = ObjectTask {
+        path: "link".into(),
+        metadata: source.stat("link").await.unwrap(),
+    };
+    assert!(
+        matches!(copy_object(&source, &destination, &task, &config(), &CancellationToken::new()).await,
+        Err(Error::UnsupportedEntry(path)) if path == "link")
+    );
+    let mut engine = TransferEngine::new(source, destination, config()).unwrap();
+    assert!(matches!(engine.run(&CancellationToken::new()).await,
+        Err(Error::UnsupportedEntry(path)) if path == "link"));
+    assert!(!destination_dir.path().join("link").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_directory_and_dangling_symlinks_during_listing() {
+    let outside = tempfile::tempdir().unwrap();
+    for target in [outside.path().to_owned(), outside.path().join("missing")] {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target, source.path().join("link")).unwrap();
+        let mut engine =
+            TransferEngine::new(local(source.path()), local(destination.path()), config()).unwrap();
+        assert!(matches!(engine.run(&CancellationToken::new()).await,
+            Err(Error::UnsupportedEntry(path)) if path == "link"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copy_object_rejects_symlinked_parent_directories_at_either_endpoint() {
+    for source_link in [false, true] {
+        let source_dir = tempfile::tempdir().unwrap();
+        let destination_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = if source_link {
+            source_dir.path()
+        } else {
+            destination_dir.path()
+        };
+        std::os::unix::fs::symlink(outside.path(), root.join("nested")).unwrap();
+        let source = local(source_dir.path());
+        let destination = local(destination_dir.path());
+        source.write("nested/file", "payload").await.unwrap();
+        let task = ObjectTask {
+            path: "nested/file".into(),
+            metadata: source.stat("nested/file").await.unwrap(),
+        };
+        assert!(
+            matches!(copy_object(&source, &destination, &task, &config(), &CancellationToken::new()).await,
+            Err(Error::UnsupportedEntry(path)) if path == "nested/file")
+        );
+        assert!(!destination_dir.path().join("nested/file").exists());
+    }
 }

@@ -132,8 +132,10 @@ directory exists before constructing its operator. Keep local trees stable durin
 the transfer: files have no ETag or conditional reads, so the engine checks size
 and modification time before and after copying and checks the destination again
 after SHA-256 verification. These checks are best effort, not filesystem snapshots.
-Use regular files in trusted directories; symlinks and special files are not
-supported.
+Use regular files in trusted directories. Listing rejects symlinks (including
+directory and dangling links) and special files. Copying also rejects symlinks in
+either endpoint's path. These checks assume a stable tree; they do not provide
+race-free filesystem confinement against concurrent directory replacement.
 
 Local enumeration inspects native directory entries before OpenDAL can normalize
 them or follow links. Directory names such as `folder ` keep their spaces in file

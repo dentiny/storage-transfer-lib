@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 
 use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
-use crate::validation::validate_destination;
+use crate::validation::{validate_destination, validate_local_path};
 use crate::{CancellationToken, Error, Result};
 
 pub(crate) async fn verify_object(
@@ -17,6 +17,7 @@ pub(crate) async fn verify_object(
         biased;
         _ = cancellation.cancelled() => Err(Error::Cancelled),
         result = async {
+            validate_local_path(destination, path, true).await?;
             let metadata = destination.stat(path).await?;
             let local = destination.info().scheme() == "fs";
             let etag = validate_destination(source, &metadata, path, destination.info().capability(), local)?;

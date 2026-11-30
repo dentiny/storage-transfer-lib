@@ -1,4 +1,6 @@
-use opendal::raw::normalize_path;
+use std::path::{Component, Path, PathBuf};
+
+use opendal::raw::{new_std_io_error, normalize_path};
 use opendal::{Capability, Metadata, Operator};
 
 use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
@@ -73,6 +75,34 @@ pub(crate) fn validate_key(path: &str) -> Result<()> {
         return Err(Error::Unsupported(
             "object key cannot be preserved by OpenDAL path normalization".into(),
         ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_local_path(
+    operator: &Operator,
+    path: &str,
+    must_exist: bool,
+) -> Result<()> {
+    if operator.info().scheme() != "fs" {
+        return Ok(());
+    }
+    let mut absolute = PathBuf::from(operator.info().root());
+    for component in Path::new(path).components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(Error::UnsupportedEntry(path.into()));
+        }
+        absolute.push(component);
+        match tokio::fs::symlink_metadata(&absolute).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::UnsupportedEntry(path.into()));
+            }
+            Ok(_) => {}
+            Err(error) if !must_exist && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(new_std_io_error(error).into()),
+        }
     }
     Ok(())
 }
