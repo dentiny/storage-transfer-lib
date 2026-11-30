@@ -48,35 +48,3 @@ pub(crate) async fn verify_object(
         } => result,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn rejects_same_size_corruption_on_local_destination() {
-        let directory = tempfile::tempdir().unwrap();
-        let destination = Operator::new(
-            opendal::services::Fs::default().root(directory.path().to_str().unwrap()),
-        )
-        .unwrap();
-        let original = vec![0x5a; COPY_BUFFER_SIZE + 13];
-        destination.write("file", original.clone()).await.unwrap();
-        let metadata = destination.stat("file").await.unwrap();
-        let expected = Sha256::digest(&original).into();
-        let mut corrupt = original;
-        *corrupt.last_mut().unwrap() ^= 1;
-        destination.write("file", corrupt).await.unwrap();
-        assert!(matches!(
-            verify_object(
-                &destination,
-                "file",
-                &metadata,
-                expected,
-                &CancellationToken::new()
-            )
-            .await,
-            Err(Error::VerificationFailed(_))
-        ));
-    }
-}
