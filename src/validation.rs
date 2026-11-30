@@ -1,7 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use opendal::raw::{new_std_io_error, normalize_path};
-use opendal::{Capability, Metadata, Operator};
+use opendal::{Capability, Metadata, MetadataBuilder, Operator};
 
 use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
 use crate::{Error, ObjectTask, Result, TransferConfig};
@@ -206,83 +206,101 @@ pub(crate) fn validate_local_snapshot(
     Ok(())
 }
 
-pub(crate) fn validate_metadata(metadata: &Metadata, capability: Capability) -> Result<()> {
-    for (name, present, supported) in [
-        (
-            "content type",
-            metadata.content_type().is_some(),
-            capability.write_with_content_type,
-        ),
-        (
-            "content encoding",
-            metadata.content_encoding().is_some(),
-            capability.write_with_content_encoding,
-        ),
-        (
-            "content disposition",
-            metadata.content_disposition().is_some(),
-            capability.write_with_content_disposition,
-        ),
-        (
-            "cache control",
-            metadata.cache_control().is_some(),
-            capability.write_with_cache_control,
-        ),
-        (
-            "user metadata",
-            metadata.user_metadata().is_some(),
-            capability.write_with_user_metadata,
-        ),
-    ] {
-        if present && !supported {
-            return Err(Error::Unsupported(format!(
-                "destination cannot preserve {name}"
-            )));
-        }
+// Decide once which metadata will be written and verified. S3 requires full
+// preservation; local files omit fields their backend cannot store.
+pub(crate) fn prepare_metadata(
+    metadata: &Metadata,
+    capability: Capability,
+    local: bool,
+) -> Result<Metadata> {
+    let mut copied = MetadataBuilder::file(metadata.content_length());
+    if let Some(value) = metadata_field(
+        metadata.content_type(),
+        capability.write_with_content_type,
+        local,
+        "content type",
+    )? {
+        copied.content_type(value);
     }
-    Ok(())
+    if let Some(value) = metadata_field(
+        metadata.content_encoding(),
+        capability.write_with_content_encoding,
+        local,
+        "content encoding",
+    )? {
+        copied.content_encoding(value);
+    }
+    if let Some(value) = metadata_field(
+        metadata.content_disposition(),
+        capability.write_with_content_disposition,
+        local,
+        "content disposition",
+    )? {
+        copied.content_disposition(value);
+    }
+    if let Some(value) = metadata_field(
+        metadata.cache_control(),
+        capability.write_with_cache_control,
+        local,
+        "cache control",
+    )? {
+        copied.cache_control(value);
+    }
+    if let Some(values) = metadata_field(
+        metadata.user_metadata(),
+        capability.write_with_user_metadata,
+        local,
+        "user metadata",
+    )? {
+        copied.user_metadata(
+            values
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+    }
+    Ok(copied.build())
+}
+
+fn metadata_field<T>(
+    value: Option<T>,
+    supported: bool,
+    local: bool,
+    name: &str,
+) -> Result<Option<T>> {
+    if supported {
+        Ok(value)
+    } else if value.is_some() && !local {
+        Err(Error::Unsupported(format!(
+            "destination cannot preserve {name}"
+        )))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn validate_destination<'a>(
     source: &Metadata,
     destination: &'a Metadata,
     path: &str,
-    capability: Capability,
     local: bool,
 ) -> Result<Option<&'a str>> {
     if !destination.is_file() || destination.content_length() != source.content_length() {
         return Err(Error::VerificationFailed(path.into()));
     }
-    for (expected, actual, supported) in [
-        (
-            source.content_type(),
-            destination.content_type(),
-            capability.write_with_content_type,
-        ),
-        (
-            source.content_encoding(),
-            destination.content_encoding(),
-            capability.write_with_content_encoding,
-        ),
+    for (expected, actual) in [
+        (source.content_type(), destination.content_type()),
+        (source.content_encoding(), destination.content_encoding()),
         (
             source.content_disposition(),
             destination.content_disposition(),
-            capability.write_with_content_disposition,
         ),
-        (
-            source.cache_control(),
-            destination.cache_control(),
-            capability.write_with_cache_control,
-        ),
+        (source.cache_control(), destination.cache_control()),
     ] {
-        if supported && expected.is_some() && expected != actual {
+        if expected.is_some() && expected != actual {
             return Err(Error::VerificationFailed(path.into()));
         }
     }
-    if let Some(expected) = source
-        .user_metadata()
-        .filter(|_| capability.write_with_user_metadata)
-    {
+    if let Some(expected) = source.user_metadata() {
         let actual = destination.user_metadata();
         for (key, value) in expected {
             if actual.as_ref().and_then(|values| values.get(key)) != Some(value) {
@@ -317,4 +335,57 @@ pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_policy_keeps_s3_strict_and_filters_local_expectations() {
+        let mut builder = MetadataBuilder::file(17);
+        builder
+            .content_type("application/octet-stream")
+            .content_encoding("identity")
+            .content_disposition("attachment")
+            .cache_control("max-age=60")
+            .user_metadata([("owner".into(), "test".into())]);
+        let source = builder.build();
+        assert!(matches!(
+            prepare_metadata(&source, Capability::default(), false),
+            Err(Error::Unsupported(_))
+        ));
+        let filtered = prepare_metadata(&source, Capability::default(), true).unwrap();
+        assert_eq!(filtered.content_length(), 17);
+        assert!(filtered.content_type().is_none());
+        assert!(filtered.content_encoding().is_none());
+        assert!(filtered.content_disposition().is_none());
+        assert!(filtered.cache_control().is_none());
+        assert!(filtered.user_metadata().is_none());
+        let capability = Capability {
+            write_with_content_type: true,
+            write_with_content_encoding: true,
+            write_with_content_disposition: true,
+            write_with_cache_control: true,
+            write_with_user_metadata: true,
+            ..Default::default()
+        };
+        let copied = prepare_metadata(&source, capability, false).unwrap();
+        assert!(validate_destination(&copied, &source, "file", true).is_ok());
+        for (expected, actual) in [
+            (source.content_type(), copied.content_type()),
+            (source.content_encoding(), copied.content_encoding()),
+            (source.content_disposition(), copied.content_disposition()),
+            (source.cache_control(), copied.cache_control()),
+        ] {
+            assert_eq!(expected, actual);
+        }
+        assert_eq!(copied.user_metadata().unwrap().get("owner"), Some("test"));
+        let mut changed = source.into_builder();
+        changed.content_type("text/plain");
+        assert!(matches!(
+            validate_destination(&copied, &changed.build(), "file", true),
+            Err(Error::VerificationFailed(_))
+        ));
+    }
 }

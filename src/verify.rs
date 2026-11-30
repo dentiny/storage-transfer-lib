@@ -20,7 +20,7 @@ pub(crate) async fn verify_object(
             validate_local_path(destination, path, true).await?;
             let metadata = destination.stat(path).await?;
             let local = destination.info().scheme() == "fs";
-            let etag = validate_destination(source, &metadata, path, destination.info().capability(), local)?;
+            let etag = validate_destination(source, &metadata, path, local)?;
             let mut reader = destination.reader_with(path).chunk(COPY_BUFFER_SIZE).concurrent(1);
             if let Some(etag) = etag {
                 reader = reader.if_match(etag);

@@ -1,13 +1,13 @@
 use opendal::options::WriteOptions;
-use opendal::{Capability, Metadata, Operator, Reader, Writer};
+use opendal::{Metadata, Operator, Reader, Writer};
 use sha2::{Digest, Sha256};
 
 use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{
-    validate_config, validate_copy, validate_local_path, validate_local_snapshot,
-    validate_metadata, validate_source,
+    prepare_metadata, validate_config, validate_copy, validate_local_path, validate_local_snapshot,
+    validate_source,
 };
 use crate::verify::verify_object;
 use crate::{
@@ -54,9 +54,8 @@ pub(crate) async fn copy_prepared(
     };
     let etag = validate_source(&metadata, task, local_source)?;
     let capability = destination.info().capability();
-    if destination.info().scheme() != "fs" {
-        validate_metadata(&metadata, capability)?;
-    }
+    let copied_metadata =
+        prepare_metadata(&metadata, capability, destination.info().scheme() == "fs")?;
     let mut reader = source
         .reader_with(&task.path)
         .chunk(COPY_BUFFER_SIZE)
@@ -66,7 +65,7 @@ pub(crate) async fn copy_prepared(
     }
     let reader = reader.await?;
     let mut writer = destination
-        .writer_options(&task.path, write_options(&metadata, capability))
+        .writer_options(&task.path, write_options(&copied_metadata))
         .await?;
     let digest = match write_data(&reader, &mut writer, task, cancellation).await {
         Ok(digest) => digest,
@@ -89,7 +88,14 @@ pub(crate) async fn copy_prepared(
     if let Err(error) = writer.close().await {
         return abort(&mut writer, error.into()).await;
     }
-    verify_object(destination, &task.path, &metadata, digest, cancellation).await
+    verify_object(
+        destination,
+        &task.path,
+        &copied_metadata,
+        digest,
+        cancellation,
+    )
+    .await
 }
 
 async fn write_data(
@@ -129,36 +135,21 @@ async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     Err(original)
 }
 
-fn write_options(metadata: &Metadata, capability: Capability) -> WriteOptions {
+fn write_options(metadata: &Metadata) -> WriteOptions {
     WriteOptions {
         if_not_exists: true,
         chunk: Some(COPY_BUFFER_SIZE),
         concurrent: 1,
-        content_type: metadata
-            .content_type()
-            .filter(|_| capability.write_with_content_type)
-            .map(str::to_owned),
-        content_encoding: metadata
-            .content_encoding()
-            .filter(|_| capability.write_with_content_encoding)
-            .map(str::to_owned),
-        content_disposition: metadata
-            .content_disposition()
-            .filter(|_| capability.write_with_content_disposition)
-            .map(str::to_owned),
-        cache_control: metadata
-            .cache_control()
-            .filter(|_| capability.write_with_cache_control)
-            .map(str::to_owned),
-        user_metadata: metadata
-            .user_metadata()
-            .filter(|_| capability.write_with_user_metadata)
-            .map(|values| {
-                values
-                    .into_iter()
-                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                    .collect()
-            }),
+        content_type: metadata.content_type().map(str::to_owned),
+        content_encoding: metadata.content_encoding().map(str::to_owned),
+        content_disposition: metadata.content_disposition().map(str::to_owned),
+        cache_control: metadata.cache_control().map(str::to_owned),
+        user_metadata: metadata.user_metadata().map(|values| {
+            values
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        }),
         ..Default::default()
     }
 }
