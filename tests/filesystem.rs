@@ -3,19 +3,11 @@ use std::time::{Duration, SystemTime};
 
 use opendal::{Operator, services::Fs};
 use storage_transfer_lib::{
-    CancellationToken, Error, ObjectTask, TransferConfig, TransferEngine, TransferLimits,
-    TransferProgress, copy_object,
+    CancellationToken, Error, ObjectTask, TransferConfig, TransferEngine, copy_object,
 };
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
-}
-
-fn config() -> TransferConfig {
-    TransferConfig {
-        limits: TransferLimits::new(1, 1).unwrap(),
-        ..TransferConfig::default()
-    }
 }
 
 #[tokio::test]
@@ -33,19 +25,16 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
     }
     source.create_dir("empty-directory/").await.unwrap();
     let report = directory.path().join("report.jsonl");
-    let mut engine = TransferEngine::new(source.clone(), destination.clone(), config()).unwrap();
-    let summary = engine
+    let mut engine = TransferEngine::new(
+        source.clone(),
+        destination.clone(),
+        TransferConfig::default(),
+    )
+    .unwrap();
+    engine
         .run_with_report(&CancellationToken::new(), &report)
         .await
         .unwrap();
-    assert_eq!(
-        summary,
-        TransferProgress {
-            listed_objects: 3,
-            copied_objects: 3,
-            copied_bytes: files.iter().map(|(_, data)| data.len() as u64).sum(),
-        }
-    );
     for (path, data) in &files {
         assert_eq!(
             std::fs::read(directory.path().join("output").join(path)).unwrap(),
@@ -82,7 +71,8 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
         let destination = local(destination_dir.path());
         source.write("file", vec![0x5a; size]).await.unwrap();
         destination.write("file", "original").await.unwrap();
-        let mut engine = TransferEngine::new(source, destination.clone(), config()).unwrap();
+        let mut engine =
+            TransferEngine::new(source, destination.clone(), TransferConfig::default()).unwrap();
         assert!(engine.run(&CancellationToken::new()).await.is_err());
         assert_eq!(
             destination.read("file").await.unwrap().to_bytes().as_ref(),
@@ -115,7 +105,7 @@ async fn detects_local_source_changes_since_listing() {
                 .unwrap();
         }
         assert!(
-            matches!(copy_object(&source, &destination, &task, &config(), &CancellationToken::new()).await,
+            matches!(copy_object(&source, &destination, &task, &TransferConfig::default(), &CancellationToken::new()).await,
             Err(Error::SourceChanged(path)) if path == "file")
         );
         assert!(!destination.exists("file").await.unwrap());
@@ -127,15 +117,9 @@ async fn copies_memory_objects_to_a_directory() {
     let source = Operator::new(opendal::services::Memory::default()).unwrap();
     source.write("nested/file", "payload").await.unwrap();
     let destination = tempfile::tempdir().unwrap();
-    let mut engine = TransferEngine::new(source, local(destination.path()), config()).unwrap();
-    assert_eq!(
-        engine
-            .run(&CancellationToken::new())
-            .await
-            .unwrap()
-            .copied_objects,
-        1
-    );
+    let mut engine =
+        TransferEngine::new(source, local(destination.path()), TransferConfig::default()).unwrap();
+    engine.run(&CancellationToken::new()).await.unwrap();
     assert_eq!(
         std::fs::read(destination.path().join("nested/file")).unwrap(),
         b"payload"

@@ -1,13 +1,11 @@
 use opendal::options::WriteOptions;
-use opendal::{Metadata, Operator, Reader, Writer};
+use opendal::{Capability, Metadata, Operator, Reader, Writer};
 use sha2::{Digest, Sha256};
 
 use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
-use crate::validation::{
-    prepare_metadata, validate_config, validate_copy, validate_snapshot, validate_source,
-};
+use crate::validation::{validate_config, validate_copy, validate_revision, validate_source};
 use crate::verify::verify_object;
 use crate::{
     CancellationToken, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -52,8 +50,7 @@ pub(crate) async fn copy_prepared(
         result = stat => result?,
     };
     let etag = validate_source(&metadata, task, source_capability.read_with_if_match)?;
-    let capability = destination.info().capability();
-    let copied_metadata = prepare_metadata(&metadata, capability);
+    let options = write_options(&metadata, destination.info().capability());
     let mut reader = source
         .reader_with(&task.path)
         .chunk(COPY_BUFFER_SIZE)
@@ -63,7 +60,7 @@ pub(crate) async fn copy_prepared(
     }
     let reader = reader.await?;
     let mut writer = destination
-        .writer_options(&task.path, write_options(&copied_metadata))
+        .writer_options(&task.path, options.clone())
         .await?;
     let digest = match write_data(&reader, &mut writer, task, cancellation).await {
         Ok(digest) => digest,
@@ -73,7 +70,7 @@ pub(crate) async fn copy_prepared(
     if !source_capability.read_with_if_match {
         let unchanged = async {
             let current = source.stat(&task.path).await?;
-            validate_snapshot(&metadata, &current, &task.path)
+            validate_revision(&metadata, &current, &task.path)
         }
         .await;
         if let Err(error) = unchanged {
@@ -88,7 +85,8 @@ pub(crate) async fn copy_prepared(
     verify_object(
         destination,
         &task.path,
-        &copied_metadata,
+        metadata.content_length(),
+        &options,
         digest,
         cancellation,
     )
@@ -132,21 +130,36 @@ async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     Err(original)
 }
 
-fn write_options(metadata: &Metadata) -> WriteOptions {
+fn write_options(metadata: &Metadata, capability: Capability) -> WriteOptions {
     WriteOptions {
         if_not_exists: true,
         chunk: Some(COPY_BUFFER_SIZE),
         concurrent: 1,
-        content_type: metadata.content_type().map(str::to_owned),
-        content_encoding: metadata.content_encoding().map(str::to_owned),
-        content_disposition: metadata.content_disposition().map(str::to_owned),
-        cache_control: metadata.cache_control().map(str::to_owned),
-        user_metadata: metadata.user_metadata().map(|values| {
-            values
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect()
-        }),
+        content_type: metadata
+            .content_type()
+            .filter(|_| capability.write_with_content_type)
+            .map(str::to_owned),
+        content_encoding: metadata
+            .content_encoding()
+            .filter(|_| capability.write_with_content_encoding)
+            .map(str::to_owned),
+        content_disposition: metadata
+            .content_disposition()
+            .filter(|_| capability.write_with_content_disposition)
+            .map(str::to_owned),
+        cache_control: metadata
+            .cache_control()
+            .filter(|_| capability.write_with_cache_control)
+            .map(str::to_owned),
+        user_metadata: metadata
+            .user_metadata()
+            .filter(|_| capability.write_with_user_metadata)
+            .map(|values| {
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect()
+            }),
         ..Default::default()
     }
 }

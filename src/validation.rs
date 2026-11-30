@@ -1,5 +1,6 @@
+use opendal::options::WriteOptions;
 use opendal::raw::normalize_path;
-use opendal::{Capability, Metadata, MetadataBuilder, Operator};
+use opendal::{Capability, Metadata, Operator};
 
 use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
 use crate::{Error, ObjectTask, Result, TransferConfig};
@@ -38,19 +39,14 @@ fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
             "source must support stat/read and destination must support stat/read and create-only writes".into(),
         ));
     }
-    validate_writer(write)?;
-    Ok(())
+    validate_writer(write)
 }
 
 fn validate_object(task: &ObjectTask) -> Result<()> {
     if !task.metadata.is_file() || task.path.ends_with('/') {
         return Err(Error::UnsupportedEntry(task.path.clone()));
     }
-    validate_key(&task.path)
-}
-
-pub(crate) fn validate_key(path: &str) -> Result<()> {
-    if normalize_path(path) != path {
+    if normalize_path(&task.path) != task.path {
         return Err(Error::Unsupported(
             "object key cannot be preserved by OpenDAL path normalization".into(),
         ));
@@ -103,17 +99,8 @@ pub(crate) fn validate_source<'a>(
     task: &ObjectTask,
     conditional: bool,
 ) -> Result<Option<&'a str>> {
-    if !metadata.is_file()
-        || metadata.content_length() != task.metadata.content_length()
-        || task
-            .metadata
-            .etag()
-            .is_some_and(|etag| metadata.etag() != Some(etag))
-    {
-        return Err(Error::SourceChanged(task.path.clone()));
-    }
+    validate_revision(&task.metadata, metadata, &task.path)?;
     if !conditional {
-        validate_snapshot(&task.metadata, metadata, &task.path)?;
         return Ok(None);
     }
     metadata
@@ -125,81 +112,53 @@ pub(crate) fn validate_source<'a>(
         })
 }
 
-// Without conditional reads, compare the available revision metadata around
-// streaming. Callers must keep source data stable; this is not a snapshot.
-pub(crate) fn validate_snapshot(expected: &Metadata, actual: &Metadata, path: &str) -> Result<()> {
-    if !actual.is_file()
-        || actual.content_length() != expected.content_length()
-        || (expected.last_modified().is_some()
-            && actual.last_modified() != expected.last_modified())
-        || (expected.etag().is_some() && actual.etag() != expected.etag())
-    {
+pub(crate) fn validate_revision(expected: &Metadata, actual: &Metadata, path: &str) -> Result<()> {
+    // ETags avoid timestamp precision differences between list and stat.
+    let changed = match expected.etag() {
+        Some(etag) => actual.etag() != Some(etag),
+        None => {
+            expected.last_modified().is_some() && actual.last_modified() != expected.last_modified()
+        }
+    };
+    if !actual.is_file() || actual.content_length() != expected.content_length() || changed {
         return Err(Error::SourceChanged(path.into()));
     }
     Ok(())
 }
 
-// Write and verify only metadata the destination advertises support for.
-pub(crate) fn prepare_metadata(metadata: &Metadata, capability: Capability) -> Metadata {
-    let mut copied = MetadataBuilder::file(metadata.content_length());
-    if capability.write_with_content_type
-        && let Some(value) = metadata.content_type()
-    {
-        copied.content_type(value);
-    }
-    if capability.write_with_content_encoding
-        && let Some(value) = metadata.content_encoding()
-    {
-        copied.content_encoding(value);
-    }
-    if capability.write_with_content_disposition
-        && let Some(value) = metadata.content_disposition()
-    {
-        copied.content_disposition(value);
-    }
-    if capability.write_with_cache_control
-        && let Some(value) = metadata.cache_control()
-    {
-        copied.cache_control(value);
-    }
-    if capability.write_with_user_metadata
-        && let Some(values) = metadata.user_metadata()
-    {
-        copied.user_metadata(
-            values
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned())),
-        );
-    }
-    copied.build()
-}
-
 pub(crate) fn validate_destination<'a>(
-    source: &Metadata,
+    size: u64,
     destination: &'a Metadata,
     path: &str,
+    options: &WriteOptions,
     conditional: bool,
 ) -> Result<Option<&'a str>> {
-    if !destination.is_file() || destination.content_length() != source.content_length() {
+    if !destination.is_file() || destination.content_length() != size {
         return Err(Error::VerificationFailed(path.into()));
     }
     for (expected, actual) in [
-        (source.content_type(), destination.content_type()),
-        (source.content_encoding(), destination.content_encoding()),
+        (options.content_type.as_deref(), destination.content_type()),
         (
-            source.content_disposition(),
+            options.content_encoding.as_deref(),
+            destination.content_encoding(),
+        ),
+        (
+            options.content_disposition.as_deref(),
             destination.content_disposition(),
         ),
-        (source.cache_control(), destination.cache_control()),
+        (
+            options.cache_control.as_deref(),
+            destination.cache_control(),
+        ),
     ] {
         if expected.is_some() && expected != actual {
             return Err(Error::VerificationFailed(path.into()));
         }
     }
-    if let Some(expected) = source.user_metadata() {
+    if let Some(expected) = &options.user_metadata {
         let actual = destination.user_metadata();
         for (key, value) in expected {
-            if actual.as_ref().and_then(|values| values.get(key)) != Some(value) {
+            if actual.as_ref().and_then(|values| values.get(key)) != Some(value.as_str()) {
                 return Err(Error::VerificationFailed(path.into()));
             }
         }

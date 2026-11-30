@@ -89,62 +89,31 @@ Ctrl+C requests cancellation and waits for the engine to finish its best-effort 
 
 ## Copy local folders
 
-Enable OpenDAL's `services-fs` feature in your application to build local operators:
-
-```toml
-opendal = { version = "0.59.5", default-features = false, features = ["services-fs", "executors-tokio"] }
-```
-
-Pass `Fs` operators to the same `TransferEngine` API:
+Enable OpenDAL's `services-fs` feature in your application. Inside a Tokio
+runtime, pass local operators to the same engine:
 
 ```rust
 use opendal::{services::Fs, Operator};
 use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = Operator::new(Fs::default().root("/data/input"))?;
-    let destination = Operator::new(Fs::default().root("/data/output"))?;
-    let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
-    let summary = engine.run(&CancellationToken::new()).await?;
-    println!("Copied {} files ({} bytes)", summary.copied_objects, summary.copied_bytes);
-    Ok(())
-}
+let source = Operator::new(Fs::default().root("/data/input"))?;
+let destination = Operator::new(Fs::default().root("/data/output"))?;
+let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
+engine.run(&CancellationToken::new()).await?;
 ```
 
-`/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Local-to-local,
-local-to-S3, and S3-to-local transfers all use the same bounded queue, 8 MiB
-streaming buffer, cancellation, progress, and JSONL report APIs. Either endpoint
-can be replaced by an S3 operator from the example above. `BucketProducer` and
-`copy_object` also accept local operators.
+`/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Either endpoint
+can also be an S3 operator. All listing and I/O use OpenDAL; capabilities select
+conditional reads and supported metadata. Without conditional reads, the engine
+checks size and available revision metadata around copying and verification.
+Reports retain relative `path` values and absolute paths for local endpoints.
 
-The engine uses `Operator` for all listing, stat, reads and writes. Backend
-capabilities determine which conditional requests and metadata fields are used.
-The source needs listing, stat and reads; the destination needs stat, reads,
-streaming writes and create-only writes. No backend-name allowlist is applied.
-When conditional reads are supported, the engine uses ETags. Otherwise it compares
-size and available modification-time/ETag metadata around copying and verification.
-Only destination-supported metadata is written and verified. Reports keep `path`
-relative and use absolute filesystem paths for local endpoints; S3 paths remain
-bucket-relative keys.
-
-The caller supplies stable, non-overlapping roots. The engine does not infer
-storage identity or compare directory overlap. OpenDAL's `Fs` builder creates
-missing roots; check that your source exists before building its operator.
-Hard links and symbolic links receive no special handling. Link behavior and path
-normalization follow the configured OpenDAL backend. For local transfers, use
-ordinary UTF-8 names without leading/trailing whitespace: OpenDAL 0.59.5 can
-normalize such directory names and silently omit their contents during listing.
-Empty directories and filesystem attributes such as permissions, ownership and
-timestamps are not preserved.
-
-Local writes use create-only semantics and fail if a destination file already
-exists. Use `Fs` without `atomic_write_dir`: OpenDAL 0.59.5's temporary-file rename
-mode cannot guarantee create-only publication when another writer races the
-transfer. Without that option, a failed or cancelled write can leave a partial
-local file, which is never counted as copied. Inspect and remove incomplete files
-before retrying. Keep report files outside the source tree so listing does not
-include a growing report.
+Supply stable, non-overlapping roots and an existing source directory. Link and
+path semantics follow OpenDAL; use UTF-8 names without leading/trailing whitespace.
+Empty directories, permissions, ownership and timestamps are not preserved.
+Use `Fs` without `atomic_write_dir` for create-only writes. Failed or cancelled
+writes can leave partial files; inspect them before retrying. Keep reports
+outside the source tree.
 
 ## Configuration
 
