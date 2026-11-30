@@ -65,7 +65,11 @@ fn validate_object(task: &ObjectTask) -> Result<()> {
     if !task.metadata.is_file() || task.path.ends_with('/') {
         return Err(Error::UnsupportedEntry(task.path.clone()));
     }
-    if normalize_path(&task.path) != task.path {
+    validate_key(&task.path)
+}
+
+pub(crate) fn validate_key(path: &str) -> Result<()> {
+    if normalize_path(path) != path {
         return Err(Error::Unsupported(
             "object key cannot be preserved by OpenDAL path normalization".into(),
         ));

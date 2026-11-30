@@ -135,6 +135,13 @@ after SHA-256 verification. These checks are best effort, not filesystem snapsho
 Use regular files in trusted directories; symlinks and special files are not
 supported.
 
+Local enumeration inspects native directory entries before OpenDAL can normalize
+them or follow links. Directory names such as `folder ` keep their spaces in file
+paths. File paths that OpenDAL cannot preserve (including leading/trailing
+whitespace and non-UTF-8 names) fail explicitly instead of being silently skipped.
+The queue and copy pipeline are shared with S3; local traversal retains one open
+directory per nesting level.
+
 Local writes use create-only semantics and fail if a destination file already
 exists. Use `Fs` without `atomic_write_dir`: OpenDAL 0.59.5's temporary-file rename
 mode cannot guarantee create-only publication when another writer races the

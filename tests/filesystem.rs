@@ -78,6 +78,46 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
 }
 
 #[tokio::test]
+async fn preserves_trailing_spaces_in_directory_names() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::create_dir(source.path().join("folder ")).unwrap();
+    std::fs::write(source.path().join("folder /data.txt"), b"payload").unwrap();
+    let mut engine =
+        TransferEngine::new(local(source.path()), local(destination.path()), config()).unwrap();
+    assert_eq!(
+        engine
+            .run(&CancellationToken::new())
+            .await
+            .unwrap()
+            .copied_objects,
+        1
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("folder /data.txt")).unwrap(),
+        b"payload"
+    );
+}
+
+#[tokio::test]
+async fn rejects_paths_that_opendal_cannot_preserve() {
+    for path in [" file", "file ", " folder/data.txt"] {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let file = source.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"payload").unwrap();
+        let mut engine =
+            TransferEngine::new(local(source.path()), local(destination.path()), config()).unwrap();
+        assert!(matches!(
+            engine.run(&CancellationToken::new()).await,
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
 async fn local_collisions_are_create_only_including_empty_files() {
     for size in [0, 17, 8 * 1024 * 1024 + 13] {
         let source_dir = tempfile::tempdir().unwrap();
