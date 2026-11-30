@@ -316,48 +316,10 @@ async fn copies_between_s3_and_local_folders_using_the_same_engine() {
 
 #[tokio::test]
 async fn local_source_mutation_during_streaming_aborts_s3_upload() {
-    use opendal::{
-        Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator, services::Fs,
-    };
-    use std::io::Write;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use opendal::{Operator, services::Fs};
     use storage_transfer_lib::{TransferConfig, TransferEngine};
 
-    #[derive(Clone)]
-    struct MutatingTransport {
-        bucket: TestBucket,
-        source_path: std::path::PathBuf,
-        mutated: Arc<AtomicBool>,
-    }
-
-    impl HttpTransport for MutatingTransport {
-        async fn fetch(
-            &self,
-            request: http::Request<Buffer>,
-        ) -> opendal::Result<http::Response<HttpBody>> {
-            if request.method() == http::Method::PUT
-                && request
-                    .uri()
-                    .query()
-                    .is_some_and(|query| query.contains("partNumber"))
-                && !self.mutated.swap(true, Ordering::SeqCst)
-            {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&self.source_path)
-                    .unwrap()
-                    .write_all(b"changed")
-                    .unwrap();
-            }
-            self.bucket.fetch(request).await
-        }
-    }
-
     let size = 2 * BUFFER_SIZE + 13;
-    let bucket = TestBucket::new(&[size], Fault::None).without_metadata();
     let directory = tempfile::tempdir().unwrap();
     let source = Operator::new(Fs::default().root(directory.path().to_str().unwrap())).unwrap();
     source
@@ -369,22 +331,16 @@ async fn local_source_mutation_during_streaming_aborts_s3_upload() {
         )
         .await
         .unwrap();
-    let transport = MutatingTransport {
-        bucket: bucket.clone(),
-        source_path: directory.path().join("objects/0"),
-        mutated: Arc::new(AtomicBool::new(false)),
-    };
+    let bucket = TestBucket::new(&[size], Fault::None)
+        .without_metadata()
+        .with_source_mutation(directory.path().join("objects/0"));
     let (_, destination) = bucket.operators();
-    let destination = destination.with_context(
-        OperationContext::new().with_http_transport(HttpTransporter::new(transport.clone())),
-    );
     let mut engine = TransferEngine::new(source, destination, TransferConfig::default()).unwrap();
     let progress = engine.subscribe();
     assert!(matches!(
         engine.run(&CancellationToken::new()).await,
         Err(Error::SourceChanged(_))
     ));
-    assert!(transport.mutated.load(Ordering::SeqCst));
     assert_eq!(progress.borrow().copied_objects, 0);
     bucket.assert_failures(0, 0, 1);
     bucket.assert_stopped();

@@ -1,3 +1,5 @@
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{StreamExt, stream};
@@ -70,6 +72,7 @@ pub struct TestBucket {
     source_prefix: String,
     destination_prefix: String,
     metadata: bool,
+    source_mutation: Option<PathBuf>,
 }
 
 impl TestBucket {
@@ -96,6 +99,7 @@ impl TestBucket {
             source_prefix: String::new(),
             destination_prefix: String::new(),
             metadata: true,
+            source_mutation: None,
         }
     }
 
@@ -111,6 +115,11 @@ impl TestBucket {
 
     pub fn without_metadata(mut self) -> Self {
         self.metadata = false;
+        self
+    }
+
+    pub fn with_source_mutation(mut self, path: PathBuf) -> Self {
+        self.source_mutation = Some(path);
         self
     }
 
@@ -369,6 +378,16 @@ impl TestBucket {
         if let Some(part) = part {
             assert!(!object.completed);
             assert_eq!(part, object.parts + 1);
+            if part == 1
+                && let Some(path) = &self.source_mutation
+            {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(b"changed")
+                    .unwrap();
+            }
             object.parts += 1;
         } else {
             self.check_metadata(request);
