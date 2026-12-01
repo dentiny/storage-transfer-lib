@@ -31,9 +31,7 @@ pub enum Fault {
     BlockRead,
     ExistingDestination,
     Throttled,
-    CorruptDestination,
     UnavailableDestination,
-    SourceChanged,
     TimeoutRead,
     AbortHang,
     AbortDenied,
@@ -107,7 +105,7 @@ impl TestBucket {
         self
     }
 
-    fn operators(&self) -> (Operator, Operator) {
+    pub fn operators(&self) -> (Operator, Operator) {
         let operator = |bucket, prefix: &str| {
             Operator::new(
                 S3::default()
@@ -147,11 +145,9 @@ impl TestBucket {
     // Copy one fixture object with a single HTTP permit shared by both operators.
     pub async fn copy(&self, index: usize) -> Result<()> {
         let (source, destination) = self.operators();
-        let mut metadata = MetadataBuilder::file(self.sizes[index] as u64);
-        metadata.etag(ETAG);
         let task = ObjectTask {
             path: format!("objects/{index}"),
-            metadata: metadata.build(),
+            metadata: MetadataBuilder::file(self.sizes[index] as u64).build(),
         };
         copy_object(
             &source,
@@ -259,18 +255,12 @@ impl TestBucket {
         Self::response(StatusCode::OK, xml)
     }
 
-    fn stat(&self, index: usize, destination: bool, request: &Request<Buffer>) -> Response<Buffer> {
-        if destination {
-            if !self.state.lock().unwrap().objects[index].completed {
-                return Self::response(StatusCode::NOT_FOUND, "");
-            }
-        } else {
-            assert_eq!(request.headers()["if-match"], ETAG);
-        }
-        if index == 0 && !destination {
+    fn stat(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
+        assert!(!request.headers().contains_key("if-match"));
+        if index == 0 {
             match self.fault {
                 Fault::Panic => panic!("injected worker panic"),
-                Fault::Copy => return Self::response(StatusCode::PRECONDITION_FAILED, ""),
+                Fault::Copy => return Self::response(StatusCode::FORBIDDEN, ""),
                 _ => {}
             }
         }
@@ -284,35 +274,21 @@ impl TestBucket {
         response
     }
 
-    async fn read(
-        &self,
-        index: usize,
-        destination: bool,
-        request: &Request<Buffer>,
-    ) -> Response<Buffer> {
-        if destination {
-            assert!(self.state.lock().unwrap().objects[index].completed);
-        } else {
-            if matches!(self.fault, Fault::SourceChanged) {
-                return Self::response(StatusCode::PRECONDITION_FAILED, "");
-            }
-            if matches!(self.fault, Fault::Throttled)
-                && self.state.lock().unwrap().failed_reads == 0
-            {
-                self.state.lock().unwrap().failed_reads += 1;
-                self.read_started.notify_one();
-                return Self::response(StatusCode::TOO_MANY_REQUESTS, "");
-            }
-            if matches!(self.fault, Fault::TimeoutRead) {
-                self.state.lock().unwrap().failed_reads += 1;
-                std::future::pending::<()>().await;
-            }
+    async fn read(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
+        if matches!(self.fault, Fault::Throttled) && self.state.lock().unwrap().failed_reads == 0 {
+            self.state.lock().unwrap().failed_reads += 1;
+            self.read_started.notify_one();
+            return Self::response(StatusCode::TOO_MANY_REQUESTS, "");
         }
-        if !destination && matches!(self.fault, Fault::BlockRead) {
+        if matches!(self.fault, Fault::TimeoutRead) {
+            self.state.lock().unwrap().failed_reads += 1;
+            std::future::pending::<()>().await;
+        }
+        if matches!(self.fault, Fault::BlockRead) {
             self.read_started.notify_one();
             std::future::pending::<()>().await;
         }
-        assert_eq!(request.headers()["if-match"], ETAG);
+        assert!(!request.headers().contains_key("if-match"));
         let range: BytesRange = request.headers()["range"]
             .to_str()
             .unwrap()
@@ -323,16 +299,11 @@ impl TestBucket {
         assert!(size > 0 && size <= BUFFER_SIZE as u64);
         assert!(range.offset() + size <= self.sizes[index] as u64);
         let range = range.to_content_range(self.sizes[index]).unwrap();
-        if !destination {
-            self.state.lock().unwrap().objects[index].reads += 1;
-        }
-        let mut bytes: Vec<u8> = range
+        self.state.lock().unwrap().objects[index].reads += 1;
+        let bytes: Vec<u8> = range
             .clone()
             .map(|offset| ((index + offset) % 251) as u8)
             .collect();
-        if destination && matches!(self.fault, Fault::CorruptDestination) {
-            bytes[0] ^= 1;
-        }
         let mut response = Self::response(StatusCode::PARTIAL_CONTENT, bytes);
         let content_range = BytesContentRange::default()
             .with_range(range.start as u64, (range.end - 1) as u64)
@@ -362,7 +333,7 @@ impl TestBucket {
             assert_eq!(part, object.parts + 1);
             object.parts += 1;
         } else {
-            Self::check_metadata(request);
+            self.check_metadata(request);
             if let Some(response) = Self::collision(request, object) {
                 return response;
             }
@@ -401,7 +372,7 @@ impl TestBucket {
         )
     }
 
-    fn check_metadata(request: &Request<Buffer>) {
+    fn check_metadata(&self, request: &Request<Buffer>) {
         for (name, value) in METADATA {
             assert_eq!(request.headers()[name], value);
         }
@@ -481,22 +452,16 @@ impl HttpTransport for TestBucket {
         let response = match (request.method(), path.as_slice(), params.as_slice()) {
             (&Method::GET, ["", "source"], params) => self.list(params),
             (&Method::HEAD, ["", "source", "objects", index], []) => {
-                self.stat(index.parse().unwrap(), false, &request)
+                self.stat(index.parse().unwrap(), &request)
             }
             (&Method::GET, ["", "source", "objects", index], []) => {
-                self.read(index.parse().unwrap(), false, &request).await
-            }
-            (&Method::HEAD, ["", "destination", "objects", index], []) => {
-                self.stat(index.parse().unwrap(), true, &request)
-            }
-            (&Method::GET, ["", "destination", "objects", index], []) => {
-                self.read(index.parse().unwrap(), true, &request).await
+                self.read(index.parse().unwrap(), &request).await
             }
             (&Method::PUT, ["", "destination", "objects", index], []) => {
                 self.write(index.parse().unwrap(), &request, None)
             }
             (&Method::POST, ["", "destination", "objects", _], [("uploads", "")]) => {
-                Self::check_metadata(&request);
+                self.check_metadata(&request);
                 Self::response(
                     StatusCode::OK,
                     "<InitiateMultipartUploadResult><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>",

@@ -1,8 +1,14 @@
 # storage-transfer-lib
 
-A Rust library for copying objects from one S3-compatible bucket to another using Apache OpenDAL. It preserves object keys, streams data in bounded chunks, and verifies the destination with SHA-256 and supported metadata before counting an object as copied.
+A Rust library for copying files between S3-compatible buckets and local filesystem directories using Apache OpenDAL. It preserves relative paths and streams data in bounded chunks. A file counts as copied when its destination writer closes successfully.
 
-The engine recursively lists file objects into a bounded queue. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes, verification, and retries.
+The engine recursively lists file objects into a bounded queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes and retries.
+
+**Source files must remain unchanged for the entire transfer**, including listing
+and copying. This includes contents, sizes, names, copied metadata and the set of files
+under the source root. The caller must enforce this: the library does not use
+conditional source reads or detect changes. Modifying the source during a run can
+produce incomplete or inconsistent output even when the run succeeds.
 
 ## Setup
 
@@ -11,13 +17,16 @@ Requires Rust 1.91 or newer and a Tokio runtime. Add these dependencies to your 
 ```toml
 [dependencies]
 storage-transfer-lib = "0.1.1"
-opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "http-transport-reqwest-rustls", "executors-tokio"] }
+opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "http-transport-reqwest", "executors-tokio"] }
 tokio = { version = "1.53.3", features = ["macros", "rt", "signal"] }
 ```
 
+Call `opendal::install_default()` before constructing S3 operators to install the
+default HTTP transport.
+
 ## Copy a bucket on OCI
 
-Use existing source and destination buckets. The credentials need permission to list/read the source and read/write the destination, including multipart operations. Destination reads are required for verification.
+Use existing source and destination buckets. The credentials need permission to list/read the source and write the destination, including multipart operations. Destination read permission is not required.
 
 For OCI, use a **Customer Secret Key** access-key/secret-key pair and the namespace's S3 compatibility endpoint. See [Oracle's S3 compatibility setup](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm).
 
@@ -56,6 +65,7 @@ fn bucket(name: &str) -> Result<Operator, Box<dyn Error>> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    opendal::install_default();
     let source = bucket(&env::var("SOURCE_BUCKET")?)?;
     let destination = bucket(&env::var("DESTINATION_BUCKET")?)?;
     let config = TransferConfig {
@@ -87,6 +97,33 @@ Run your application with `cargo run --release`. `transfer.jsonl` must not alrea
 
 Ctrl+C requests cancellation and waits for the engine to finish its best-effort cleanup. Completed objects remain in place. Active write/close operations can take time to finish under the configured timeout and retry policy. Cleanup errors are ignored and the first task error is returned. Dropping the transfer future or terminating the process cannot guarantee cleanup of unfinished multipart uploads.
 
+## Copy local folders
+
+Enable OpenDAL's `services-fs` feature in your application. Inside a Tokio
+runtime, pass local operators to the same engine:
+
+```rust
+use opendal::{services::Fs, Operator};
+use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
+
+let source = Operator::new(Fs::default().root("/data/input"))?;
+let destination = Operator::new(Fs::default().root("/data/output"))?;
+let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
+engine.run(&CancellationToken::new()).await?;
+```
+
+`/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Either endpoint
+can also be an S3 operator. All listing and I/O use OpenDAL; capabilities select
+the metadata supported by the destination.
+Reports retain relative `path` values and absolute paths for local endpoints.
+
+Supply non-overlapping roots and an existing source directory. Link and
+path semantics follow OpenDAL; use UTF-8 names without leading/trailing whitespace.
+Empty directories, permissions, ownership and timestamps are not preserved.
+Use `Fs` without `atomic_write_dir` for create-only writes. Failed or cancelled
+writes can leave partial files; inspect them before retrying. Keep reports
+outside the source tree.
+
 ## Configuration
 
 Create a configuration with `TransferConfig::default()` and override the fields you need:
@@ -109,7 +146,7 @@ The engine installs OpenDAL timeout and retry layers on both operators. HTTP cap
 
 Call `engine.subscribe()` before starting a run to obtain a `tokio::sync::watch::Receiver<TransferProgress>`. Use `changed().await` to observe updates and `borrow_and_update()` to read the latest counters. Watch receivers retain the latest snapshot rather than every update. Release the borrowed snapshot before awaiting again.
 
-Progress includes `listed_objects`, `copied_objects`, and `copied_bytes`. Copied counters advance only after destination verification succeeds. A successful run returns the final `TransferProgress`; after an error, the receiver still exposes partial progress.
+Progress includes `listed_objects`, `copied_objects`, and `copied_bytes`. Copied counters advance after the destination writer closes successfully. A successful run returns the final `TransferProgress`; after an error, the receiver still exposes partial progress.
 
 `run_with_report` writes JSONL records incrementally for attempted objects, followed by a final progress/error record when the run returns. For example:
 
@@ -141,7 +178,20 @@ this library adds no filesystem-style prefix validation.
 
 The caller chooses the source and destination buckets. The library does not infer
 bucket identity from operator names or compare directory overlap. Create-only
-writes, conditional source reads, cancellation and destination verification also
-apply to scoped transfers. Report `path` stays relative to the configured source root;
+writes and cancellation also apply to scoped transfers. Report `path` stays relative to the configured source root;
 new `source_path` and `destination_path` fields contain complete bucket-relative
 keys for auditing.
+
+## Tests
+
+Run `cargo test` with Rust 1.91 or newer.
+
+`tests/s3s.rs` starts an authenticated S3 server in the test process on an ephemeral
+loopback port, then closes it after testing local → S3 → S3 → local transfers.
+It uses temporary storage and needs no Docker, external service or credentials.
+Run it alone with `cargo test --test s3s`.
+
+The s3s 0.11 test uses ListObjects V1 and covers HTTP round trips, multipart
+data and user metadata.
+The mock transport tests cover pagination, other metadata and create-only writes,
+which this older emulator does not fully implement.

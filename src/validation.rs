@@ -1,5 +1,5 @@
 use opendal::raw::normalize_path;
-use opendal::{Capability, Metadata, Operator};
+use opendal::{Capability, Operator};
 
 use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
 use crate::{Error, ObjectTask, Result, TransferConfig};
@@ -11,34 +11,28 @@ pub(crate) fn validate_copy(
 ) -> Result<()> {
     validate_object(task)?;
     validate_operators(source, destination)?;
-    validate_object_size(
-        task.metadata.content_length(),
-        destination.info().capability(),
-    )
+    validate_object_size(task.metadata.content_length(), destination)
 }
 
 pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Result<()> {
     validate_operators(source, destination)?;
     if !source.info().capability().list {
         return Err(Error::Unsupported(
-            "source must support bucket listing".into(),
+            "source must support recursive listing".into(),
         ));
     }
     Ok(())
 }
 
 fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
-    validate_buckets(source, destination)?;
     let read = source.info().capability();
     let write = destination.info().capability();
-    validate_conditions(read, write)?;
-    validate_multipart(write)?;
-    if !write.stat || !write.read_with_if_match {
+    if !read.read || !read.stat || !write.write || !write.write_with_if_not_exists {
         return Err(Error::Unsupported(
-            "destination must support conditional reads for verification".into(),
+            "source must support stat/read and destination must support create-only writes".into(),
         ));
     }
-    Ok(())
+    validate_writer(write)
 }
 
 fn validate_object(task: &ObjectTask) -> Result<()> {
@@ -53,25 +47,7 @@ fn validate_object(task: &ObjectTask) -> Result<()> {
     Ok(())
 }
 
-fn validate_buckets(source: &Operator, destination: &Operator) -> Result<()> {
-    if source.info().scheme() != "s3" || destination.info().scheme() != "s3" {
-        return Err(Error::Unsupported(
-            "only S3-compatible buckets are supported".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_conditions(read: Capability, write: Capability) -> Result<()> {
-    if !read.read_with_if_match || !read.stat_with_if_match || !write.write_with_if_not_exists {
-        return Err(Error::Unsupported(
-            "conditional source reads and create-only writes are required".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_multipart(write: Capability) -> Result<()> {
+fn validate_writer(write: Capability) -> Result<()> {
     if !write.write_can_multi
         || !write.write_can_empty
         || write
@@ -82,14 +58,22 @@ fn validate_multipart(write: Capability) -> Result<()> {
             .is_some_and(|max| COPY_BUFFER_SIZE > max)
     {
         return Err(Error::Unsupported(
-            "destination cannot use the configured multipart buffer size".into(),
+            "destination cannot stream with the configured buffer size".into(),
         ));
     }
     Ok(())
 }
 
-fn validate_object_size(size: u64, write: Capability) -> Result<()> {
-    let max_size = (COPY_BUFFER_SIZE as u64 * MAX_COPY_PARTS).min(
+fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
+    let write = destination.info().capability();
+    // OpenDAL's capability does not expose a multipart count limit. Retain the
+    // existing S3 preflight bound instead of failing after 10,000 uploads.
+    let part_limit = if destination.info().scheme() == "s3" {
+        COPY_BUFFER_SIZE as u64 * MAX_COPY_PARTS
+    } else {
+        u64::MAX
+    };
+    let max_size = part_limit.min(
         write
             .write_total_max_size
             .map(|size| size as u64)
@@ -101,90 +85,6 @@ fn validate_object_size(size: u64, write: Capability) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-pub(crate) fn validate_source<'a>(metadata: &'a Metadata, task: &ObjectTask) -> Result<&'a str> {
-    if !metadata.is_file() || metadata.content_length() != task.metadata.content_length() {
-        return Err(Error::SourceChanged(task.path.clone()));
-    }
-    metadata
-        .etag()
-        .filter(|etag| !etag.is_empty())
-        .ok_or_else(|| {
-            Error::Unsupported("source must provide an ETag for conditional range reads".into())
-        })
-}
-
-pub(crate) fn validate_metadata(metadata: &Metadata, capability: Capability) -> Result<()> {
-    for (name, present, supported) in [
-        (
-            "content type",
-            metadata.content_type().is_some(),
-            capability.write_with_content_type,
-        ),
-        (
-            "content encoding",
-            metadata.content_encoding().is_some(),
-            capability.write_with_content_encoding,
-        ),
-        (
-            "content disposition",
-            metadata.content_disposition().is_some(),
-            capability.write_with_content_disposition,
-        ),
-        (
-            "cache control",
-            metadata.cache_control().is_some(),
-            capability.write_with_cache_control,
-        ),
-        (
-            "user metadata",
-            metadata.user_metadata().is_some(),
-            capability.write_with_user_metadata,
-        ),
-    ] {
-        if present && !supported {
-            return Err(Error::Unsupported(format!(
-                "destination cannot preserve {name}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_destination<'a>(
-    source: &Metadata,
-    destination: &'a Metadata,
-    path: &str,
-) -> Result<&'a str> {
-    if !destination.is_file() || destination.content_length() != source.content_length() {
-        return Err(Error::VerificationFailed(path.into()));
-    }
-    for (expected, actual) in [
-        (source.content_type(), destination.content_type()),
-        (source.content_encoding(), destination.content_encoding()),
-        (
-            source.content_disposition(),
-            destination.content_disposition(),
-        ),
-        (source.cache_control(), destination.cache_control()),
-    ] {
-        if expected.is_some() && expected != actual {
-            return Err(Error::VerificationFailed(path.into()));
-        }
-    }
-    if let Some(expected) = source.user_metadata() {
-        let actual = destination.user_metadata();
-        for (key, value) in expected {
-            if actual.as_ref().and_then(|values| values.get(key)) != Some(value) {
-                return Err(Error::VerificationFailed(path.into()));
-            }
-        }
-    }
-    destination
-        .etag()
-        .filter(|etag| !etag.is_empty())
-        .ok_or_else(|| Error::VerificationFailed(path.into()))
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {

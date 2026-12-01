@@ -1,12 +1,9 @@
 use opendal::options::WriteOptions;
-use opendal::{Metadata, Operator, Reader, Writer};
-use sha2::{Digest, Sha256};
+use opendal::{Capability, Metadata, Operator, Reader, Writer};
 
-use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
-use crate::validation::{validate_config, validate_copy, validate_metadata, validate_source};
-use crate::verify::verify_object;
+use crate::validation::{validate_config, validate_copy};
 use crate::{
     CancellationToken, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
 };
@@ -37,36 +34,32 @@ pub(crate) async fn copy_prepared(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     validate_copy(source, destination, task)?;
-    let mut stat = source.stat_with(&task.path);
-    if let Some(etag) = task.metadata.etag() {
-        stat = stat.if_match(etag);
-    }
+    // Listing may omit metadata that needs to be preserved on writes.
     let metadata = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(Error::Cancelled),
-        result = stat => result?,
+        result = source.stat(&task.path) => result?,
     };
-    let etag = validate_source(&metadata, task)?;
-    validate_metadata(&metadata, destination.info().capability())?;
     let reader = source
         .reader_with(&task.path)
-        .if_match(etag)
         .chunk(COPY_BUFFER_SIZE)
         .concurrent(1)
         .await?;
     let mut writer = destination
-        .writer_options(&task.path, write_options(&metadata))
+        .writer_options(
+            &task.path,
+            write_options(&metadata, destination.info().capability()),
+        )
         .await?;
-    let digest = match write_data(&reader, &mut writer, task, cancellation).await {
-        Ok(digest) => digest,
-        Err(error) => return abort(&mut writer, error).await,
-    };
+    if let Err(error) = write_data(&reader, &mut writer, task, cancellation).await {
+        return abort(&mut writer, error).await;
+    }
 
     // Drain close under the operator's retry/timeout policy before using the writer again.
     if let Err(error) = writer.close().await {
         return abort(&mut writer, error.into()).await;
     }
-    verify_object(destination, &task.path, &metadata, digest, cancellation).await
+    Ok(())
 }
 
 async fn write_data(
@@ -74,8 +67,7 @@ async fn write_data(
     writer: &mut Writer,
     task: &ObjectTask,
     cancellation: &CancellationToken,
-) -> Result<Sha256Digest> {
-    let mut hash = Sha256::new();
+) -> Result<()> {
     let size = task.metadata.content_length();
     let mut offset = 0;
     while offset < size {
@@ -85,12 +77,6 @@ async fn write_data(
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             result = reader.read(offset..end) => result?,
         };
-        if buffer.len() as u64 != end - offset {
-            return Err(Error::SourceChanged(task.path.clone()));
-        }
-        for chunk in buffer.clone() {
-            hash.update(chunk);
-        }
         // Let the bounded retry finish so abort retains the underlying writer state.
         writer.write(buffer).await?;
         offset = end;
@@ -98,7 +84,7 @@ async fn write_data(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    Ok(hash.finalize().into())
+    Ok(())
 }
 
 async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
@@ -106,21 +92,36 @@ async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     Err(original)
 }
 
-fn write_options(metadata: &Metadata) -> WriteOptions {
+fn write_options(metadata: &Metadata, capability: Capability) -> WriteOptions {
     WriteOptions {
         if_not_exists: true,
         chunk: Some(COPY_BUFFER_SIZE),
         concurrent: 1,
-        content_type: metadata.content_type().map(str::to_owned),
-        content_encoding: metadata.content_encoding().map(str::to_owned),
-        content_disposition: metadata.content_disposition().map(str::to_owned),
-        cache_control: metadata.cache_control().map(str::to_owned),
-        user_metadata: metadata.user_metadata().map(|values| {
-            values
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .collect()
-        }),
+        content_type: metadata
+            .content_type()
+            .filter(|_| capability.write_with_content_type)
+            .map(str::to_owned),
+        content_encoding: metadata
+            .content_encoding()
+            .filter(|_| capability.write_with_content_encoding)
+            .map(str::to_owned),
+        content_disposition: metadata
+            .content_disposition()
+            .filter(|_| capability.write_with_content_disposition)
+            .map(str::to_owned),
+        cache_control: metadata
+            .cache_control()
+            .filter(|_| capability.write_with_cache_control)
+            .map(str::to_owned),
+        user_metadata: metadata
+            .user_metadata()
+            .filter(|_| capability.write_with_user_metadata)
+            .map(|values| {
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect()
+            }),
         ..Default::default()
     }
 }

@@ -11,9 +11,7 @@ pub enum Error {
     Storage(opendal::Error),
     ConsumerClosed,
     Unsupported(String),
-    SourceChanged(String),
     Cancelled,
-    VerificationFailed(String),
     Report(std::io::Error),
     Task(tokio::task::JoinError),
 }
@@ -35,12 +33,7 @@ impl fmt::Display for Error {
             Self::UnsupportedEntry(path) => write!(f, "unknown entry type: {path}"),
             Self::Storage(error) => write!(f, "storage operation failed: {error}"),
             Self::Unsupported(reason) => write!(f, "unsupported copy: {reason}"),
-            Self::SourceChanged(path) => write!(
-                f,
-                "source object changed or returned an invalid range: {path}"
-            ),
             Self::Cancelled => write!(f, "transfer cancelled"),
-            Self::VerificationFailed(path) => write!(f, "destination verification failed: {path}"),
             Self::Report(error) => write!(f, "transfer report failed: {error}"),
             Self::Task(error) => write!(f, "transfer task failed: {error}"),
             Self::ConsumerClosed => {

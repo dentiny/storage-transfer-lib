@@ -63,11 +63,8 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
         let error = engine.run(&cancellation).await.unwrap_err();
         match fault {
             Fault::Panic => assert!(matches!(error, Error::Task(error) if error.is_panic())),
-            Fault::Listing => assert!(
+            Fault::Listing | Fault::Copy => assert!(
                 matches!(error, Error::Storage(error) if error.kind() == opendal::ErrorKind::PermissionDenied)
-            ),
-            Fault::Copy => assert!(
-                matches!(error, Error::Storage(error) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
             ),
             _ => unreachable!(),
         }
@@ -135,12 +132,10 @@ async fn cancellation_attempts_cleanup_and_preserves_first_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reports_verified_success_and_incomplete_objects() {
+async fn reports_completed_and_incomplete_objects() {
     for (fault, expected) in [
         (Fault::None, "copied"),
-        (Fault::CorruptDestination, "failed"),
         (Fault::UnavailableDestination, "failed"),
-        (Fault::SourceChanged, "failed"),
         (Fault::TimeoutRead, "failed"),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -152,9 +147,6 @@ async fn reports_verified_success_and_incomplete_objects() {
             .await;
         match fault {
             Fault::None => assert_eq!(result.unwrap().copied_objects, 1),
-            Fault::CorruptDestination => {
-                assert!(matches!(result, Err(Error::VerificationFailed(_))))
-            }
             Fault::UnavailableDestination => {
                 assert!(matches!(result, Err(Error::Storage(_))));
                 bucket.assert_failures(0, 3, 0);
@@ -163,11 +155,9 @@ async fn reports_verified_success_and_incomplete_objects() {
                 assert!(matches!(result, Err(Error::Storage(_))));
                 bucket.assert_failures(3, 0, 0);
             }
-            _ => assert!(
-                matches!(result, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
-            ),
+            _ => unreachable!(),
         }
-        let report = std::fs::read_to_string(&path).unwrap();
+        let report = tokio::fs::read_to_string(&path).await.unwrap();
         let records: Vec<serde_json::Value> = report
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -186,7 +176,7 @@ async fn reports_verified_success_and_incomplete_objects() {
                 .await,
             Err(Error::Report(_))
         ));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), report);
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), report);
     }
 }
 
@@ -217,7 +207,8 @@ async fn copies_relative_paths_between_directory_roots_and_reports_full_keys() {
         let destination = opendal::raw::normalize_root(destination)
             .trim_start_matches('/')
             .to_owned();
-        let records: Vec<serde_json::Value> = std::fs::read_to_string(report)
+        let records: Vec<serde_json::Value> = tokio::fs::read_to_string(report)
+            .await
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())

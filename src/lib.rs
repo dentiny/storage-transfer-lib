@@ -8,7 +8,6 @@ mod operator;
 mod producer;
 mod report;
 mod validation;
-mod verify;
 mod worker;
 
 pub use common::{ObjectTask, TransferProgress};

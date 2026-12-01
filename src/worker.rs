@@ -40,12 +40,7 @@ impl CopyWorker {
             let reported = match &self.report {
                 Some(report) => {
                     report
-                        .object(
-                            &task,
-                            &result,
-                            &self.source.info().root(),
-                            &self.destination.info().root(),
-                        )
+                        .object(&task, &result, &self.source, &self.destination)
                         .await
                 }
                 None => Ok(()),
