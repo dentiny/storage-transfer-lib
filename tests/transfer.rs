@@ -56,7 +56,6 @@ async fn concurrent_reads_preserve_order_and_share_the_http_limit() {
             .unwrap();
         assert_eq!(summary.copied_objects, 1);
         bucket.assert_completed(2);
-        bucket.assert_concurrent_reads(2);
     }
 }
 

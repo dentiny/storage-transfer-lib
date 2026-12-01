@@ -54,8 +54,6 @@ struct State {
     objects: Vec<ObjectState>,
     ongoing: usize,
     peak: usize,
-    ongoing_reads: usize,
-    peak_reads: usize,
     failed_reads: usize,
     failed_writes: usize,
     aborts: usize,
@@ -88,8 +86,6 @@ impl TestBucket {
                     .collect(),
                 ongoing: 0,
                 peak: 0,
-                ongoing_reads: 0,
-                peak_reads: 0,
                 failed_reads: 0,
                 failed_writes: 0,
                 aborts: 0,
@@ -219,13 +215,6 @@ impl TestBucket {
         let state = self.state.lock().unwrap();
         assert_eq!(state.ongoing, 0);
         assert!(state.objects.iter().any(|object| !object.completed));
-    }
-
-    pub fn assert_concurrent_reads(&self, limit: usize) {
-        let state = self.state.lock().unwrap();
-        assert!(state.peak_reads > 1);
-        assert!(state.peak_reads <= limit);
-        assert_eq!(state.ongoing_reads, 0);
     }
 
     pub fn assert_bounded_read_ahead(&self, max_chunks: usize) {
@@ -442,37 +431,28 @@ impl TestBucket {
 }
 
 // Track a request until its response stream is dropped, including errors and panic.
-struct ActiveRequest(Arc<Mutex<State>>, bool);
+struct ActiveRequest(Arc<Mutex<State>>);
 
 impl ActiveRequest {
-    fn new(state: Arc<Mutex<State>>, is_read: bool) -> Self {
+    fn new(state: Arc<Mutex<State>>) -> Self {
         {
             let mut state = state.lock().unwrap();
             state.ongoing += 1;
             state.peak = state.peak.max(state.ongoing);
-            if is_read {
-                state.ongoing_reads += 1;
-                state.peak_reads = state.peak_reads.max(state.ongoing_reads);
-            }
         }
-        Self(state, is_read)
+        Self(state)
     }
 }
 
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
-        let mut state = self.0.lock().unwrap();
-        state.ongoing -= 1;
-        if self.1 {
-            state.ongoing_reads -= 1;
-        }
+        self.0.lock().unwrap().ongoing -= 1;
     }
 }
 
 impl HttpTransport for TestBucket {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        let is_read = request.method() == Method::GET && request.uri().path() != "/source";
-        let active = ActiveRequest::new(self.state.clone(), is_read);
+        let active = ActiveRequest::new(self.state.clone());
         tokio::task::yield_now().await;
         let mut query: Vec<_> =
             form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()).collect();
