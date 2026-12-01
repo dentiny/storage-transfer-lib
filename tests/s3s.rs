@@ -48,7 +48,9 @@ async fn transfers_folders_over_s3_http() {
     opendal::install_default();
     let storage = tempfile::tempdir().unwrap();
     for bucket in ["source", "destination"] {
-        std::fs::create_dir(storage.path().join(bucket)).unwrap();
+        tokio::fs::create_dir(storage.path().join(bucket))
+            .await
+            .unwrap();
     }
     let mut builder = S3ServiceBuilder::new(s3s_fs::FileSystem::new(storage.path()).unwrap());
     builder.set_auth(SimpleAuth::from_single("AKEXAMPLES3S", "SKEXAMPLES3S"));
@@ -89,8 +91,10 @@ async fn transfers_folders_over_s3_http() {
     ];
     for (path, data) in &files {
         let path = input.path().join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, data).unwrap();
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(path, data).await.unwrap();
     }
 
     transfer(local(input.path()), source.clone()).await;
@@ -102,7 +106,10 @@ async fn transfers_folders_over_s3_http() {
     transfer(source.clone(), destination.clone()).await;
     transfer(destination.clone(), local(output.path())).await;
     for (path, expected) in &files {
-        assert_eq!(std::fs::read(output.path().join(path)).unwrap(), *expected);
+        assert_eq!(
+            tokio::fs::read(output.path().join(path)).await.unwrap(),
+            *expected
+        );
     }
     let metadata = destination.stat("nested/text.txt").await.unwrap();
     assert_eq!(

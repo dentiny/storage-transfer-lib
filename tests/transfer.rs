@@ -157,7 +157,7 @@ async fn reports_completed_and_incomplete_objects() {
             }
             _ => unreachable!(),
         }
-        let report = std::fs::read_to_string(&path).unwrap();
+        let report = tokio::fs::read_to_string(&path).await.unwrap();
         let records: Vec<serde_json::Value> = report
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -176,7 +176,7 @@ async fn reports_completed_and_incomplete_objects() {
                 .await,
             Err(Error::Report(_))
         ));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), report);
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), report);
     }
 }
 
@@ -207,7 +207,8 @@ async fn copies_relative_paths_between_directory_roots_and_reports_full_keys() {
         let destination = opendal::raw::normalize_root(destination)
             .trim_start_matches('/')
             .to_owned();
-        let records: Vec<serde_json::Value> = std::fs::read_to_string(report)
+        let records: Vec<serde_json::Value> = tokio::fs::read_to_string(report)
+            .await
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())

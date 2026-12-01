@@ -34,13 +34,16 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
         .unwrap();
     for (path, data) in &files {
         assert_eq!(
-            std::fs::read(directory.path().join("output").join(path)).unwrap(),
+            tokio::fs::read(directory.path().join("output").join(path))
+                .await
+                .unwrap(),
             *data
         );
     }
     // Only files are transferred; no directory markers are created.
     assert!(!destination.exists("empty-directory/").await.unwrap());
-    let records: Vec<serde_json::Value> = std::fs::read_to_string(report)
+    let records: Vec<serde_json::Value> = tokio::fs::read_to_string(report)
+        .await
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -87,7 +90,9 @@ async fn copies_memory_objects_to_a_directory() {
         TransferEngine::new(source, local(destination.path()), TransferConfig::default()).unwrap();
     engine.run(&CancellationToken::new()).await.unwrap();
     assert_eq!(
-        std::fs::read(destination.path().join("nested/file")).unwrap(),
+        tokio::fs::read(destination.path().join("nested/file"))
+            .await
+            .unwrap(),
         b"payload"
     );
 }
