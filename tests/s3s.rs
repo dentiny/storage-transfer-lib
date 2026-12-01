@@ -8,7 +8,7 @@ use opendal::{
     Operator,
     services::{Fs, S3},
 };
-use storage_transfer_lib::{CopyOptions, TransferConfig, TransferEngine};
+use storage_transfer_lib::{TransferConfig, TransferEngine};
 
 fn bucket(endpoint: &str, name: &str, root: &str) -> Operator {
     Operator::new(
@@ -33,10 +33,8 @@ fn local(path: &Path) -> Operator {
 
 async fn transfer(source: Operator, destination: Operator) {
     let config = TransferConfig {
-        copy: CopyOptions {
-            read_concurrency: 4,
-            read_prefetch: 2,
-        },
+        read_concurrency: 4,
+        read_prefetch: 2,
         ..TransferConfig::default()
     };
     let mut engine = TransferEngine::new(source, destination, config).unwrap();

@@ -88,11 +88,10 @@ fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
-    validate_limit("read_concurrency", config.copy.read_concurrency)?;
+    validate_limit("read_concurrency", config.read_concurrency)?;
     if config
-        .copy
         .read_concurrency
-        .checked_add(config.copy.read_prefetch)
+        .checked_add(config.read_prefetch)
         .and_then(|chunks| chunks.checked_mul(COPY_BUFFER_SIZE))
         .is_none()
     {

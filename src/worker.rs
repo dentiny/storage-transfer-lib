@@ -6,14 +6,14 @@ use tokio::sync::{Mutex, mpsc, watch};
 use crate::copy::copy_prepared;
 use crate::report::Report;
 
-use crate::{CopyOptions, ObjectTask, Result, TransferProgress};
+use crate::{ObjectTask, Result, TransferConfig, TransferProgress};
 
 #[derive(Clone)]
 pub(crate) struct CopyWorker {
     pub source: Operator,
     pub destination: Operator,
     pub queue: Arc<Mutex<mpsc::Receiver<ObjectTask>>>,
-    pub options: CopyOptions,
+    pub config: TransferConfig,
     pub progress: watch::Sender<TransferProgress>,
     pub report: Option<Report>,
 }
@@ -25,7 +25,7 @@ impl CopyWorker {
             let Some(task) = task else {
                 return Ok(());
             };
-            let result = copy_prepared(&self.source, &self.destination, &task, self.options).await;
+            let result = copy_prepared(&self.source, &self.destination, &task, &self.config).await;
             if result.is_ok() {
                 self.progress.send_modify(|progress| {
                     progress.copied_objects += 1;

@@ -126,8 +126,8 @@ Create a configuration with `TransferConfig::default()` and override the fields 
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
 | `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
-| `copy.read_concurrency` | 1 | Maximum simultaneous 8 MiB chunk reads per object |
-| `copy.read_prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
+| `read_concurrency` | 1 | Maximum simultaneous 8 MiB chunk reads per object |
+| `read_prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `operation_timeout` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
 | `io_timeout` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
 | `max_retries` | 2 | Additional attempts after the first attempt; `0` disables retries |
@@ -138,16 +138,14 @@ Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concu
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
-For large files, enable concurrent reads and read-ahead through `CopyOptions`:
+For large files, enable concurrent reads and read-ahead through `TransferConfig`:
 
 ```rust
-use storage_transfer_lib::{CopyOptions, TransferConfig};
+use storage_transfer_lib::TransferConfig;
 
 let config = TransferConfig {
-    copy: CopyOptions {
-        read_concurrency: 4,
-        read_prefetch: 2,
-    },
+    read_concurrency: 4,
+    read_prefetch: 2,
     ..TransferConfig::default()
 };
 ```

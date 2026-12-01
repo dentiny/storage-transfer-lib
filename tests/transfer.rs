@@ -2,16 +2,18 @@
 mod common;
 
 use common::{BUFFER_SIZE, Fault, TestBucket};
-use storage_transfer_lib::{CopyOptions, Error, TransferLimits, TransferProgress};
+use storage_transfer_lib::{Error, TransferConfig, TransferLimits, TransferProgress};
 
 #[tokio::test]
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
-    let options = CopyOptions {
+    let config = TransferConfig {
+        limits: TransferLimits::new(1, 3).unwrap(),
         read_concurrency: 2,
         read_prefetch: 2,
+        ..TransferConfig::default()
     };
     let bucket = TestBucket::new(&[10 * BUFFER_SIZE + 13], Fault::SlowWrite);
-    let mut engine = bucket.engine_with_options(TransferLimits::new(1, 3).unwrap(), options);
+    let mut engine = bucket.engine_with_config(config);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let run = engine.run();
         tokio::pin!(run);
@@ -23,7 +25,7 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
-        bucket.assert_bounded_read_ahead(options.read_concurrency + options.read_prefetch + 2);
+        bucket.assert_bounded_read_ahead(config.read_concurrency + config.read_prefetch + 2);
         bucket.resume_write.notify_one();
         run.await.unwrap();
     })
@@ -34,18 +36,14 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
 
 #[tokio::test]
 async fn concurrent_reads_preserve_order_and_share_the_http_limit() {
-    for options in [
-        CopyOptions {
-            read_concurrency: 4,
-            read_prefetch: 0,
-        },
-        CopyOptions {
-            read_concurrency: 2,
-            read_prefetch: 3,
-        },
-    ] {
+    for (read_concurrency, read_prefetch) in [(4, 0), (2, 3)] {
         let bucket = TestBucket::new(&[4 * BUFFER_SIZE + 13], Fault::ConcurrentRead);
-        let mut engine = bucket.engine_with_options(TransferLimits::new(1, 2).unwrap(), options);
+        let mut engine = bucket.engine_with_config(TransferConfig {
+            limits: TransferLimits::new(1, 2).unwrap(),
+            read_concurrency,
+            read_prefetch,
+            ..TransferConfig::default()
+        });
         let summary = tokio::time::timeout(std::time::Duration::from_secs(10), engine.run())
             .await
             .expect("concurrent reads deadlocked")
@@ -61,11 +59,13 @@ async fn read_ahead_with_one_http_permit_does_not_deadlock() {
     let bucket = TestBucket::new(&[4 * BUFFER_SIZE + 13], Fault::None);
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        bucket.copy_with_options(
+        bucket.copy_with_config(
             0,
-            CopyOptions {
+            TransferConfig {
+                limits: TransferLimits::new(1, 1).unwrap(),
                 read_concurrency: 4,
                 read_prefetch: 2,
+                ..TransferConfig::default()
             },
         ),
     )
@@ -80,11 +80,11 @@ async fn rejects_invalid_read_options() {
     let bucket = TestBucket::new(&[17], Fault::None);
     assert!(matches!(
         bucket
-            .copy_with_options(
+            .copy_with_config(
                 0,
-                CopyOptions {
+                TransferConfig {
                     read_concurrency: 0,
-                    read_prefetch: 0,
+                    ..TransferConfig::default()
                 }
             )
             .await,
@@ -95,11 +95,12 @@ async fn rejects_invalid_read_options() {
     ));
     assert!(matches!(
         bucket
-            .copy_with_options(
+            .copy_with_config(
                 0,
-                CopyOptions {
+                TransferConfig {
                     read_concurrency: 2,
                     read_prefetch: usize::MAX,
+                    ..TransferConfig::default()
                 }
             )
             .await,

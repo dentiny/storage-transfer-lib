@@ -4,7 +4,7 @@
 
 - Remove transfer cancellation tokens, `Error::Cancelled`, and the `cancelled` report status. Call `run()` or `run_with_report(path)` without a token; `copy_object` also no longer takes a token.
 - Stop listing and discard queued work after an error, then wait for active copies to finish and preserve the first error.
-- Add `TransferConfig::copy` with `CopyOptions::{read_concurrency, read_prefetch}` and stream ordered chunks to enable bounded read-ahead while writing.
+- Add `TransferConfig::{read_concurrency, read_prefetch}` and stream ordered chunks to enable bounded read-ahead while writing.
 
 - Require immutable source files throughout listing and copying; remove conditional source reads, change detection and `Error::SourceChanged`.
 - Count copies as complete when the destination writer closes successfully; remove destination read-back verification, `Error::VerificationFailed`, and destination read/stat permission requirements.

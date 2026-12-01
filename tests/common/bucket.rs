@@ -7,7 +7,7 @@ use opendal::{
     OperationContext, Operator, raw::BytesContentRange, services::S3,
 };
 use storage_transfer_lib::{
-    CopyOptions, ObjectTask, Result, TransferConfig, TransferEngine, TransferLimits, copy_object,
+    ObjectTask, Result, TransferConfig, TransferEngine, TransferLimits, copy_object,
 };
 use tokio::sync::Notify;
 
@@ -138,45 +138,36 @@ impl TestBucket {
     }
 
     pub fn engine(&self, limits: TransferLimits) -> TransferEngine {
-        self.engine_with_options(limits, CopyOptions::default())
+        self.engine_with_config(TransferConfig {
+            limits,
+            ..TransferConfig::default()
+        })
     }
 
-    pub fn engine_with_options(&self, limits: TransferLimits, copy: CopyOptions) -> TransferEngine {
+    pub fn engine_with_config(&self, config: TransferConfig) -> TransferEngine {
         let (source, destination) = self.operators();
-        TransferEngine::new(
-            source,
-            destination,
-            TransferConfig {
-                limits,
-                copy,
-                ..TransferConfig::default()
-            },
-        )
-        .unwrap()
+        TransferEngine::new(source, destination, config).unwrap()
     }
 
     // Copy one fixture object with a single HTTP permit shared by both operators.
     pub async fn copy(&self, index: usize) -> Result<()> {
-        self.copy_with_options(index, CopyOptions::default()).await
+        self.copy_with_config(
+            index,
+            TransferConfig {
+                limits: TransferLimits::new(1, 1).unwrap(),
+                ..TransferConfig::default()
+            },
+        )
+        .await
     }
 
-    pub async fn copy_with_options(&self, index: usize, copy: CopyOptions) -> Result<()> {
+    pub async fn copy_with_config(&self, index: usize, config: TransferConfig) -> Result<()> {
         let (source, destination) = self.operators();
         let task = ObjectTask {
             path: format!("objects/{index}"),
             metadata: MetadataBuilder::file(self.sizes[index] as u64).build(),
         };
-        copy_object(
-            &source,
-            &destination,
-            &task,
-            &TransferConfig {
-                limits: TransferLimits::new(1, 1).unwrap(),
-                copy,
-                ..TransferConfig::default()
-            },
-        )
-        .await
+        copy_object(&source, &destination, &task, &config).await
     }
 
     pub fn assert_completed(&self, http_limit: usize) {

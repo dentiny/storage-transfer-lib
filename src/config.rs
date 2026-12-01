@@ -68,26 +68,12 @@ impl Default for TransferLimits {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CopyOptions {
+pub struct TransferConfig {
+    pub limits: TransferLimits,
     /// Maximum concurrent chunk reads per object. Each chunk is 8 MiB.
     pub read_concurrency: usize,
     /// Extra completed chunks that OpenDAL may buffer while reading ahead.
     pub read_prefetch: usize,
-}
-
-impl Default for CopyOptions {
-    fn default() -> Self {
-        Self {
-            read_concurrency: 1,
-            read_prefetch: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TransferConfig {
-    pub limits: TransferLimits,
-    pub copy: CopyOptions,
     pub operation_timeout: Duration,
     pub io_timeout: Duration,
     // Additional attempts after the initial attempt; zero disables retries.
@@ -100,7 +86,8 @@ impl Default for TransferConfig {
     fn default() -> Self {
         Self {
             limits: TransferLimits::default(),
-            copy: CopyOptions::default(),
+            read_concurrency: 1,
+            read_prefetch: 0,
             operation_timeout: DEFAULT_OPERATION_TIMEOUT,
             io_timeout: DEFAULT_OPERATION_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,

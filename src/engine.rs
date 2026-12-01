@@ -10,15 +10,13 @@ use crate::report::Report;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
-    BucketProducer, CopyOptions, Error, HttpConcurrencyLimitLayer, Result, TransferConfig,
-    TransferLimits, TransferProgress,
+    BucketProducer, Error, HttpConcurrencyLimitLayer, Result, TransferConfig, TransferProgress,
 };
 
 pub struct TransferEngine {
     source: Operator,
     destination: Operator,
-    limits: TransferLimits,
-    copy: CopyOptions,
+    config: TransferConfig,
     progress: watch::Sender<TransferProgress>,
 }
 
@@ -32,8 +30,7 @@ impl TransferEngine {
         Ok(Self {
             source: with_policies(source.layer(layer.clone()), &config),
             destination: with_policies(destination.layer(layer), &config),
-            limits,
-            copy: config.copy,
+            config,
             progress,
         })
     }
@@ -59,7 +56,7 @@ impl TransferEngine {
 
     async fn run_inner(&mut self, report: Option<Report>) -> Result<TransferProgress> {
         self.progress.send_replace(TransferProgress::default());
-        let (producer, queue) = BucketProducer::new(self.source.clone(), self.limits);
+        let (producer, queue) = BucketProducer::new(self.source.clone(), self.config.limits);
         let producer = producer.with_progress(self.progress.clone());
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
@@ -68,11 +65,11 @@ impl TransferEngine {
             source: self.source.clone(),
             destination: self.destination.clone(),
             queue: queue.clone(),
-            options: self.copy,
+            config: self.config,
             progress: self.progress.clone(),
             report,
         };
-        for _ in 0..self.limits.worker_count() {
+        for _ in 0..self.config.limits.worker_count() {
             tasks.spawn(worker.clone().run());
         }
 
