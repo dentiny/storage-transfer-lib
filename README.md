@@ -21,6 +21,8 @@ opendal = { version = "0.59.5", default-features = false, features = ["services-
 tokio = { version = "1.53.3", features = ["macros", "rt"] }
 ```
 
+The default `s3` feature enables OpenDAL’s S3 backend and reqwest HTTP transport.
+
 Call `opendal::install_default()` before constructing S3 operators to install the
 default HTTP transport.
 
@@ -98,8 +100,9 @@ unfinished multipart uploads.
 
 ## Copy local folders
 
-Enable OpenDAL's `services-fs` feature in your application. Inside a Tokio
-runtime, pass local operators to the same engine:
+For local-only applications, set `default-features = false` on both this library
+and OpenDAL, and enable OpenDAL’s `services-fs` feature instead of its S3 and
+reqwest features. Inside a Tokio runtime, pass local operators to the same engine:
 
 ```rust
 use opendal::{services::Fs, Operator};
