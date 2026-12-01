@@ -77,15 +77,7 @@ impl TransferEngine {
         let mut failure = None;
         // After failure, stop listing and queued work, then let active copies finish.
         while let Some(result) = tasks.join_next().await {
-            let result = match result {
-                // Only the producer is aborted, after preserving the original failure.
-                Err(error)
-                    if error.id() == producer.id() && error.is_cancelled() && failure.is_some() =>
-                {
-                    continue;
-                }
-                result => result.unwrap_or_else(|error| Err(Error::Task(error))),
-            };
+            let result = result.unwrap_or_else(|error| Err(Error::Task(error)));
             if let Err(error) = result
                 && failure.is_none()
             {
