@@ -184,10 +184,14 @@ keys for auditing.
 
 ## Tests
 
-Run `cargo test` with Rust 1.96 or newer (required by the `s3s` test dependencies).
-The library itself requires Rust 1.91.
+Run `cargo test` with Rust 1.91 or newer.
 
 `tests/s3s.rs` starts an authenticated S3 server in the test process on an ephemeral
 loopback port, then closes it after testing local → S3 → S3 → local transfers.
 It uses temporary storage and needs no Docker, external service or credentials.
 Run it alone with `cargo test --test s3s`.
+
+The s3s 0.11 test uses ListObjects V1 and covers HTTP round trips, multipart
+data and user metadata.
+The mock transport tests cover pagination, other metadata and create-only writes,
+which this older emulator does not fully implement.
