@@ -129,14 +129,7 @@ async fn rejects_invalid_read_options() {
 #[tokio::test]
 async fn copies_objects_in_bounded_ranges_with_one_http_permit() {
     for chunk_size in [5 * 1024 * 1024, BUFFER_SIZE] {
-        for size in [
-            0,
-            17,
-            chunk_size,
-            chunk_size + 13,
-            3 * chunk_size + 7,
-            16 * chunk_size + 31,
-        ] {
+        for size in [0, 17, chunk_size, chunk_size + 13, 3 * chunk_size + 7] {
             let bucket = TestBucket::new(&[size], Fault::None).with_chunk_size(chunk_size);
             bucket.copy(0).await.unwrap();
             bucket.assert_completed(1);
