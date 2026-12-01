@@ -13,7 +13,6 @@ pub enum Error {
     Unsupported(String),
     SourceChanged(String),
     Cancelled,
-    VerificationFailed(String),
     Report(std::io::Error),
     Task(tokio::task::JoinError),
 }
@@ -40,7 +39,6 @@ impl fmt::Display for Error {
                 "source object changed or returned an invalid range: {path}"
             ),
             Self::Cancelled => write!(f, "transfer cancelled"),
-            Self::VerificationFailed(path) => write!(f, "destination verification failed: {path}"),
             Self::Report(error) => write!(f, "transfer report failed: {error}"),
             Self::Task(error) => write!(f, "transfer task failed: {error}"),
             Self::ConsumerClosed => {

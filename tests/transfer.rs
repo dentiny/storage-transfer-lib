@@ -135,10 +135,9 @@ async fn cancellation_attempts_cleanup_and_preserves_first_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reports_verified_success_and_incomplete_objects() {
+async fn reports_completed_and_incomplete_objects() {
     for (fault, expected) in [
         (Fault::None, "copied"),
-        (Fault::CorruptDestination, "failed"),
         (Fault::UnavailableDestination, "failed"),
         (Fault::SourceChanged, "failed"),
         (Fault::TimeoutRead, "failed"),
@@ -152,9 +151,6 @@ async fn reports_verified_success_and_incomplete_objects() {
             .await;
         match fault {
             Fault::None => assert_eq!(result.unwrap().copied_objects, 1),
-            Fault::CorruptDestination => {
-                assert!(matches!(result, Err(Error::VerificationFailed(_))))
-            }
             Fault::UnavailableDestination => {
                 assert!(matches!(result, Err(Error::Storage(_))));
                 bucket.assert_failures(0, 3, 0);

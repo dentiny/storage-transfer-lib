@@ -1,12 +1,9 @@
 use opendal::options::WriteOptions;
 use opendal::{Capability, Metadata, Operator, Reader, Writer};
-use sha2::{Digest, Sha256};
 
-use crate::common::Sha256Digest;
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy, validate_revision, validate_source};
-use crate::verify::verify_object;
 use crate::{
     CancellationToken, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
 };
@@ -50,7 +47,6 @@ pub(crate) async fn copy_prepared(
         result = stat => result?,
     };
     let etag = validate_source(&metadata, task, source_capability.read_with_if_match)?;
-    let options = write_options(&metadata, destination.info().capability());
     let mut reader = source
         .reader_with(&task.path)
         .chunk(COPY_BUFFER_SIZE)
@@ -60,12 +56,14 @@ pub(crate) async fn copy_prepared(
     }
     let reader = reader.await?;
     let mut writer = destination
-        .writer_options(&task.path, options.clone())
+        .writer_options(
+            &task.path,
+            write_options(&metadata, destination.info().capability()),
+        )
         .await?;
-    let digest = match write_data(&reader, &mut writer, task, cancellation).await {
-        Ok(digest) => digest,
-        Err(error) => return abort(&mut writer, error).await,
-    };
+    if let Err(error) = write_data(&reader, &mut writer, task, cancellation).await {
+        return abort(&mut writer, error).await;
+    }
 
     if !source_capability.read_with_if_match {
         let unchanged = async {
@@ -82,15 +80,7 @@ pub(crate) async fn copy_prepared(
     if let Err(error) = writer.close().await {
         return abort(&mut writer, error.into()).await;
     }
-    verify_object(
-        destination,
-        &task.path,
-        metadata.content_length(),
-        &options,
-        digest,
-        cancellation,
-    )
-    .await
+    Ok(())
 }
 
 async fn write_data(
@@ -98,8 +88,7 @@ async fn write_data(
     writer: &mut Writer,
     task: &ObjectTask,
     cancellation: &CancellationToken,
-) -> Result<Sha256Digest> {
-    let mut hash = Sha256::new();
+) -> Result<()> {
     let size = task.metadata.content_length();
     let mut offset = 0;
     while offset < size {
@@ -112,9 +101,6 @@ async fn write_data(
         if buffer.len() as u64 != end - offset {
             return Err(Error::SourceChanged(task.path.clone()));
         }
-        for chunk in buffer.clone() {
-            hash.update(chunk);
-        }
         // Let the bounded retry finish so abort retains the underlying writer state.
         writer.write(buffer).await?;
         offset = end;
@@ -122,7 +108,7 @@ async fn write_data(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    Ok(hash.finalize().into())
+    Ok(())
 }
 
 async fn abort(writer: &mut Writer, original: Error) -> Result<()> {

@@ -1,8 +1,8 @@
 # storage-transfer-lib
 
-A Rust library for copying files between S3-compatible buckets and local filesystem directories using Apache OpenDAL. It preserves relative paths, streams data in bounded chunks, and verifies the destination with SHA-256 and supported metadata before counting a file as copied.
+A Rust library for copying files between S3-compatible buckets and local filesystem directories using Apache OpenDAL. It preserves relative paths and streams data in bounded chunks. A file counts as copied when its destination writer closes successfully.
 
-The engine recursively lists file objects into a bounded queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes, verification, and retries.
+The engine recursively lists file objects into a bounded queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes and retries.
 
 ## Setup
 
@@ -17,7 +17,7 @@ tokio = { version = "1.53.3", features = ["macros", "rt", "signal"] }
 
 ## Copy a bucket on OCI
 
-Use existing source and destination buckets. The credentials need permission to list/read the source and read/write the destination, including multipart operations. Destination reads are required for verification.
+Use existing source and destination buckets. The credentials need permission to list/read the source and write the destination, including multipart operations. Destination read permission is not required.
 
 For OCI, use a **Customer Secret Key** access-key/secret-key pair and the namespace's S3 compatibility endpoint. See [Oracle's S3 compatibility setup](https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/s3compatibleapi.htm).
 
@@ -105,7 +105,7 @@ engine.run(&CancellationToken::new()).await?;
 `/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Either endpoint
 can also be an S3 operator. All listing and I/O use OpenDAL; capabilities select
 conditional reads and supported metadata. Without conditional reads, the engine
-checks size and available revision metadata around copying and verification.
+checks size and available source revision metadata around copying.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
 Supply stable, non-overlapping roots and an existing source directory. Link and
@@ -137,7 +137,7 @@ The engine installs OpenDAL timeout and retry layers on both operators. HTTP cap
 
 Call `engine.subscribe()` before starting a run to obtain a `tokio::sync::watch::Receiver<TransferProgress>`. Use `changed().await` to observe updates and `borrow_and_update()` to read the latest counters. Watch receivers retain the latest snapshot rather than every update. Release the borrowed snapshot before awaiting again.
 
-Progress includes `listed_objects`, `copied_objects`, and `copied_bytes`. Copied counters advance only after destination verification succeeds. A successful run returns the final `TransferProgress`; after an error, the receiver still exposes partial progress.
+Progress includes `listed_objects`, `copied_objects`, and `copied_bytes`. Copied counters advance after the destination writer closes successfully. A successful run returns the final `TransferProgress`; after an error, the receiver still exposes partial progress.
 
 `run_with_report` writes JSONL records incrementally for attempted objects, followed by a final progress/error record when the run returns. For example:
 
@@ -169,7 +169,6 @@ this library adds no filesystem-style prefix validation.
 
 The caller chooses the source and destination buckets. The library does not infer
 bucket identity from operator names or compare directory overlap. Create-only
-writes, conditional source reads, cancellation and destination verification also
-apply to scoped transfers. Report `path` stays relative to the configured source root;
+writes, conditional source reads and cancellation also apply to scoped transfers. Report `path` stays relative to the configured source root;
 new `source_path` and `destination_path` fields contain complete bucket-relative
 keys for auditing.

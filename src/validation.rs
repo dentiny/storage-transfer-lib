@@ -1,4 +1,3 @@
-use opendal::options::WriteOptions;
 use opendal::raw::normalize_path;
 use opendal::{Capability, Metadata, Operator};
 
@@ -28,15 +27,9 @@ pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Re
 fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
     let read = source.info().capability();
     let write = destination.info().capability();
-    if !read.read
-        || !read.stat
-        || !write.write
-        || !write.read
-        || !write.stat
-        || !write.write_with_if_not_exists
-    {
+    if !read.read || !read.stat || !write.write || !write.write_with_if_not_exists {
         return Err(Error::Unsupported(
-            "source must support stat/read and destination must support stat/read and create-only writes".into(),
+            "source must support stat/read and destination must support create-only writes".into(),
         ));
     }
     validate_writer(write)
@@ -124,53 +117,6 @@ pub(crate) fn validate_revision(expected: &Metadata, actual: &Metadata, path: &s
         return Err(Error::SourceChanged(path.into()));
     }
     Ok(())
-}
-
-pub(crate) fn validate_destination<'a>(
-    size: u64,
-    destination: &'a Metadata,
-    path: &str,
-    options: &WriteOptions,
-    conditional: bool,
-) -> Result<Option<&'a str>> {
-    if !destination.is_file() || destination.content_length() != size {
-        return Err(Error::VerificationFailed(path.into()));
-    }
-    for (expected, actual) in [
-        (options.content_type.as_deref(), destination.content_type()),
-        (
-            options.content_encoding.as_deref(),
-            destination.content_encoding(),
-        ),
-        (
-            options.content_disposition.as_deref(),
-            destination.content_disposition(),
-        ),
-        (
-            options.cache_control.as_deref(),
-            destination.cache_control(),
-        ),
-    ] {
-        if expected.is_some() && expected != actual {
-            return Err(Error::VerificationFailed(path.into()));
-        }
-    }
-    if let Some(expected) = &options.user_metadata {
-        let actual = destination.user_metadata();
-        for (key, value) in expected {
-            if actual.as_ref().and_then(|values| values.get(key)) != Some(value.as_str()) {
-                return Err(Error::VerificationFailed(path.into()));
-            }
-        }
-    }
-    if !conditional {
-        return Ok(None);
-    }
-    destination
-        .etag()
-        .filter(|etag| !etag.is_empty())
-        .map(Some)
-        .ok_or_else(|| Error::VerificationFailed(path.into()))
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
