@@ -178,13 +178,20 @@ number of active objects, `chunk_size`, and
 
 Call `engine.subscribe()` before starting a run to obtain a `tokio::sync::watch::Receiver<TransferProgress>`. Use `changed().await` to observe updates and `borrow_and_update()` to read the latest counters. Watch receivers retain the latest snapshot rather than every update. Release the borrowed snapshot before awaiting again.
 
-Progress includes `listed_objects`, `copied_objects`, and `copied_bytes`. Copied counters advance after the destination writer closes successfully. A successful run returns the final `TransferProgress`; after an error, the receiver still exposes partial progress.
+Progress includes `listed_objects`, `read_bytes`, `copied_objects`, and `copied_bytes`.
+`read_bytes` advances whenever a buffer is delivered from the source stream to a
+copy worker, before writing it. It counts logical bytes, excluding duplicate HTTP
+retry traffic and prefetched buffers not yet delivered to the worker. Read progress
+is retained if a later read or write fails. Copied counters advance after the
+destination writer closes successfully. A successful run returns the final
+`TransferProgress`; after an error, the receiver still exposes partial progress.
+Counters reset when a new transfer run starts.
 
 `run_with_report` writes JSONL records incrementally for attempted objects, followed by a final progress/error record when the run returns. For example:
 
 ```jsonl
 {"type":"object","path":"nested/example.bin","bytes":17,"status":"copied","error":null}
-{"type":"finished","progress":{"listed_objects":1,"copied_objects":1,"copied_bytes":17},"error":null}
+{"type":"finished","progress":{"listed_objects":1,"read_bytes":17,"copied_objects":1,"copied_bytes":17},"error":null}
 ```
 
 Object statuses are `copied` or `failed`. A failed run can leave listed objects unattempted; the report is not a complete bucket inventory or a resume database. Process termination can leave a partial report without a `finished` record.
