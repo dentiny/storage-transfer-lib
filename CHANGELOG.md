@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Make S3 and reqwest support a default-enabled `s3` feature that local-only applications can disable.
 - Report logical `read_bytes` incrementally during copying and retain them in final reports on failure.
 - Configure the shared read/write chunk size with `TransferConfig::chunk_size` (8 MiB by default).
 - Remove transfer cancellation tokens, `Error::Cancelled`, and the `cancelled` report status. Call `run()` or `run_with_report(path)` without a token; `copy_object` also no longer takes a token.
