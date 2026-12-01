@@ -1,7 +1,7 @@
 use opendal::raw::normalize_path;
 use opendal::{Capability, Operator};
 
-use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
+use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS, validate_limit};
 use crate::{Error, ObjectTask, Result, TransferConfig};
 
 pub(crate) fn validate_copy(
@@ -88,6 +88,16 @@ fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
+    validate_limit("read_concurrency", config.copy.read_concurrency)?;
+    if config
+        .copy
+        .read_concurrency
+        .checked_add(config.copy.read_prefetch)
+        .and_then(|chunks| chunks.checked_mul(COPY_BUFFER_SIZE))
+        .is_none()
+    {
+        return Err(Error::InvalidConfig("read_prefetch"));
+    }
     for (field, duration) in [
         ("operation_timeout", config.operation_timeout),
         ("io_timeout", config.io_timeout),

@@ -10,7 +10,7 @@ use crate::report::Report;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
-    BucketProducer, CancellationToken, Error, HttpConcurrencyLimitLayer, Result, TransferConfig,
+    BucketProducer, CopyOptions, Error, HttpConcurrencyLimitLayer, Result, TransferConfig,
     TransferLimits, TransferProgress,
 };
 
@@ -18,6 +18,7 @@ pub struct TransferEngine {
     source: Operator,
     destination: Operator,
     limits: TransferLimits,
+    copy: CopyOptions,
     progress: watch::Sender<TransferProgress>,
 }
 
@@ -32,6 +33,7 @@ impl TransferEngine {
             source: with_policies(source.layer(layer.clone()), &config),
             destination: with_policies(destination.layer(layer), &config),
             limits,
+            copy: config.copy,
             progress,
         })
     }
@@ -41,17 +43,13 @@ impl TransferEngine {
     }
 
     // A mutable borrow allows one transfer at a time per engine.
-    pub async fn run(&mut self, cancellation: &CancellationToken) -> Result<TransferProgress> {
-        self.run_inner(cancellation, None).await
+    pub async fn run(&mut self) -> Result<TransferProgress> {
+        self.run_inner(None).await
     }
 
-    pub async fn run_with_report(
-        &mut self,
-        cancellation: &CancellationToken,
-        path: &Path,
-    ) -> Result<TransferProgress> {
+    pub async fn run_with_report(&mut self, path: &Path) -> Result<TransferProgress> {
         let report = Report::create(path).await?;
-        let result = self.run_inner(cancellation, Some(report.clone())).await;
+        let result = self.run_inner(Some(report.clone())).await;
         let progress = *self.progress.borrow();
         let reported = report.finished(progress, &result).await;
         let progress = result?;
@@ -59,30 +57,18 @@ impl TransferEngine {
         Ok(progress)
     }
 
-    async fn run_inner(
-        &mut self,
-        cancellation: &CancellationToken,
-        report: Option<Report>,
-    ) -> Result<TransferProgress> {
+    async fn run_inner(&mut self, report: Option<Report>) -> Result<TransferProgress> {
         self.progress.send_replace(TransferProgress::default());
-        let cancellation = cancellation.child_token();
         let (producer, queue) = BucketProducer::new(self.source.clone(), self.limits);
         let producer = producer.with_progress(self.progress.clone());
         let mut tasks = JoinSet::new();
-        let producer_cancellation = cancellation.clone();
-        tasks.spawn(async move {
-            tokio::select! {
-                biased;
-                _ = producer_cancellation.cancelled() => Err(Error::Cancelled),
-                result = producer.run() => result,
-            }
-        });
-        // Keep the receiver alive until all tasks exit, preserving the original worker error.
+        let producer = tasks.spawn(producer.run());
+        let queue = Arc::new(Mutex::new(queue));
         let worker = CopyWorker {
             source: self.source.clone(),
             destination: self.destination.clone(),
-            queue: Arc::new(Mutex::new(queue)),
-            cancellation: cancellation.clone(),
+            queue: queue.clone(),
+            options: self.copy,
             progress: self.progress.clone(),
             report,
         };
@@ -91,14 +77,25 @@ impl TransferEngine {
         }
 
         let mut failure = None;
-        // After failure, drain every task so active copies can abort unfinished uploads.
+        // After failure, stop listing and queued work, then let active copies finish.
         while let Some(result) = tasks.join_next().await {
-            let result = result.unwrap_or_else(|error| Err(Error::Task(error)));
-            if let Err(error) = result {
-                cancellation.cancel();
-                if failure.is_none() {
-                    failure = Some(error);
+            let result = match result {
+                // Only the producer is aborted, after preserving the original failure.
+                Err(error)
+                    if error.id() == producer.id() && error.is_cancelled() && failure.is_some() =>
+                {
+                    continue;
                 }
+                result => result.unwrap_or_else(|error| Err(Error::Task(error))),
+            };
+            if let Err(error) = result
+                && failure.is_none()
+            {
+                failure = Some(error);
+                producer.abort();
+                let mut queue = queue.lock().await;
+                queue.close();
+                while queue.try_recv().is_ok() {}
             }
         }
         if let Some(error) = failure {

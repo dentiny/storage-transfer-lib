@@ -1,12 +1,11 @@
-use opendal::options::WriteOptions;
+use futures_util::TryStreamExt;
+use opendal::options::{ReaderOptions, WriteOptions};
 use opendal::{Capability, Metadata, Operator, Reader, Writer};
 
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
-use crate::{
-    CancellationToken, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
-};
+use crate::{CopyOptions, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig};
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
 pub async fn copy_object(
@@ -14,7 +13,6 @@ pub async fn copy_object(
     destination: &Operator,
     task: &ObjectTask,
     config: &TransferConfig,
-    cancellation: &CancellationToken,
 ) -> Result<()> {
     validate_config(config)?;
     let layer = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
@@ -22,7 +20,7 @@ pub async fn copy_object(
         &with_policies(source.clone().layer(layer.clone()), config),
         &with_policies(destination.clone().layer(layer), config),
         task,
-        cancellation,
+        config.copy,
     )
     .await
 }
@@ -31,19 +29,21 @@ pub(crate) async fn copy_prepared(
     source: &Operator,
     destination: &Operator,
     task: &ObjectTask,
-    cancellation: &CancellationToken,
+    options: CopyOptions,
 ) -> Result<()> {
     validate_copy(source, destination, task)?;
     // Listing may omit metadata that needs to be preserved on writes.
-    let metadata = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(Error::Cancelled),
-        result = source.stat(&task.path) => result?,
-    };
+    let metadata = source.stat(&task.path).await?;
     let reader = source
-        .reader_with(&task.path)
-        .chunk(COPY_BUFFER_SIZE)
-        .concurrent(1)
+        .reader_options(
+            &task.path,
+            ReaderOptions {
+                chunk: Some(COPY_BUFFER_SIZE),
+                concurrent: options.read_concurrency,
+                prefetch: options.read_prefetch,
+                ..Default::default()
+            },
+        )
         .await?;
     let mut writer = destination
         .writer_options(
@@ -51,7 +51,7 @@ pub(crate) async fn copy_prepared(
             write_options(&metadata, destination.info().capability()),
         )
         .await?;
-    if let Err(error) = write_data(&reader, &mut writer, task, cancellation).await {
+    if let Err(error) = write_data(reader, &mut writer, task).await {
         return abort(&mut writer, error).await;
     }
 
@@ -62,27 +62,17 @@ pub(crate) async fn copy_prepared(
     Ok(())
 }
 
-async fn write_data(
-    reader: &Reader,
-    writer: &mut Writer,
-    task: &ObjectTask,
-    cancellation: &CancellationToken,
-) -> Result<()> {
+async fn write_data(reader: Reader, writer: &mut Writer, task: &ObjectTask) -> Result<()> {
     let size = task.metadata.content_length();
-    let mut offset = 0;
-    while offset < size {
-        let end = (offset + COPY_BUFFER_SIZE as u64).min(size);
-        let buffer = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Err(Error::Cancelled),
-            result = reader.read(offset..end) => result?,
-        };
+    if size == 0 {
+        return Ok(());
+    }
+    // One stream preserves chunk order and keeps read-ahead active during writes.
+    // Drop it before aborting the writer on error, releasing pending read requests.
+    let mut stream = reader.into_stream(0..size).await?;
+    while let Some(buffer) = stream.try_next().await? {
         // Let the bounded retry finish so abort retains the underlying writer state.
         writer.write(buffer).await?;
-        offset = end;
-    }
-    if cancellation.is_cancelled() {
-        return Err(Error::Cancelled);
     }
     Ok(())
 }

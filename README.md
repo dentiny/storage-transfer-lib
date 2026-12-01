@@ -18,7 +18,7 @@ Requires Rust 1.91 or newer and a Tokio runtime. Add these dependencies to your 
 [dependencies]
 storage-transfer-lib = "0.1.1"
 opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "http-transport-reqwest", "executors-tokio"] }
-tokio = { version = "1.53.3", features = ["macros", "rt", "signal"] }
+tokio = { version = "1.53.3", features = ["macros", "rt"] }
 ```
 
 Call `opendal::install_default()` before constructing S3 operators to install the
@@ -47,7 +47,7 @@ The following `src/main.rs` copies all file objects to the same keys in the dest
 use std::{env, error::Error, path::Path, time::Duration};
 
 use opendal::{services::S3, Operator};
-use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine, TransferLimits};
+use storage_transfer_lib::{TransferConfig, TransferEngine, TransferLimits};
 
 fn bucket(name: &str) -> Result<Operator, Box<dyn Error>> {
     Ok(Operator::new(
@@ -76,26 +76,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..TransferConfig::default()
     };
     let mut engine = TransferEngine::new(source, destination, config)?;
-    let cancellation = CancellationToken::new();
-    let transfer = engine.run_with_report(&cancellation, Path::new("transfer.jsonl"));
-    tokio::pin!(transfer);
-
-    let summary = tokio::select! {
-        result = &mut transfer => result?,
-        signal = tokio::signal::ctrl_c() => {
-            signal?;
-            cancellation.cancel();
-            transfer.await?
-        }
-    };
+    let summary = engine.run_with_report(Path::new("transfer.jsonl")).await?;
     println!("Copied {} objects ({} bytes)", summary.copied_objects, summary.copied_bytes);
     Ok(())
 }
 ```
 
-Run your application with `cargo run --release`. `transfer.jsonl` must not already exist. Use a new report path for each run. For a transfer without a report, call `engine.run(&cancellation).await` instead.
+Run your application with `cargo run --release`. `transfer.jsonl` must not already exist. Use a new report path for each run. For a transfer without a report, call `engine.run().await` instead.
 
-Ctrl+C requests cancellation and waits for the engine to finish its best-effort cleanup. Completed objects remain in place. Active write/close operations can take time to finish under the configured timeout and retry policy. Cleanup errors are ignored and the first task error is returned. Dropping the transfer future or terminating the process cannot guarantee cleanup of unfinished multipart uploads.
+If listing or a worker fails, the engine stops listing, discards queued objects,
+and waits for active copies to finish before returning the first error. Completed
+objects remain in place. Failed copies attempt to abort unfinished writes under
+the configured timeout and retry policy; cleanup errors are ignored. Dropping
+the transfer future or terminating the process cannot guarantee cleanup of
+unfinished multipart uploads.
 
 ## Copy local folders
 
@@ -104,12 +98,12 @@ runtime, pass local operators to the same engine:
 
 ```rust
 use opendal::{services::Fs, Operator};
-use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
+use storage_transfer_lib::{TransferConfig, TransferEngine};
 
 let source = Operator::new(Fs::default().root("/data/input"))?;
 let destination = Operator::new(Fs::default().root("/data/output"))?;
 let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
-engine.run(&CancellationToken::new()).await?;
+engine.run().await?;
 ```
 
 `/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Either endpoint
@@ -120,7 +114,7 @@ Reports retain relative `path` values and absolute paths for local endpoints.
 Supply non-overlapping roots and an existing source directory. Link and
 path semantics follow OpenDAL; use UTF-8 names without leading/trailing whitespace.
 Empty directories, permissions, ownership and timestamps are not preserved.
-Use `Fs` without `atomic_write_dir` for create-only writes. Failed or cancelled
+Use `Fs` without `atomic_write_dir` for create-only writes. Failed
 writes can leave partial files; inspect them before retrying. Keep reports
 outside the source tree.
 
@@ -132,6 +126,8 @@ Create a configuration with `TransferConfig::default()` and override the fields 
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
 | `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
+| `copy.read_concurrency` | 1 | Maximum simultaneous 8 MiB chunk reads per object |
+| `copy.read_prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `operation_timeout` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
 | `io_timeout` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
 | `max_retries` | 2 | Additional attempts after the first attempt; `0` disables retries |
@@ -141,6 +137,29 @@ Create a configuration with `TransferConfig::default()` and override the fields 
 Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `max_retry_delay` must be at least `retry_delay`.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
+
+For large files, enable concurrent reads and read-ahead through `CopyOptions`:
+
+```rust
+use storage_transfer_lib::{CopyOptions, TransferConfig};
+
+let config = TransferConfig {
+    copy: CopyOptions {
+        read_concurrency: 4,
+        read_prefetch: 2,
+    },
+    ..TransferConfig::default()
+};
+```
+
+The reader uses one ordered stream across the object, so pending chunk reads can
+continue while the destination writes earlier chunks. `read_concurrency` must be
+positive; `read_prefetch` may be zero. Extra prefetch buffering is useful with
+concurrent reads (`read_concurrency > 1`). Source reads and destination writes
+still share `limits.max_ongoing_http_requests()`; per-object read concurrency
+cannot bypass that limit. Writes remain sequential. Memory use grows with the
+number of active objects, the 8 MiB chunk size, and
+`read_concurrency + read_prefetch`, plus buffers held by the copy and writer.
 
 ## Progress and reports
 
@@ -155,7 +174,7 @@ Progress includes `listed_objects`, `copied_objects`, and `copied_bytes`. Copied
 {"type":"finished","progress":{"listed_objects":1,"copied_objects":1,"copied_bytes":17},"error":null}
 ```
 
-Object statuses are `copied`, `failed`, or `cancelled`. A failed run can leave listed objects unattempted; the report is not a complete bucket inventory or a resume database. Process termination can leave a partial report without a `finished` record.
+Object statuses are `copied` or `failed`. A failed run can leave listed objects unattempted; the report is not a complete bucket inventory or a resume database. Process termination can leave a partial report without a `finished` record.
 
 ## Directory-scoped transfers
 
@@ -178,7 +197,7 @@ this library adds no filesystem-style prefix validation.
 
 The caller chooses the source and destination buckets. The library does not infer
 bucket identity from operator names or compare directory overlap. Create-only
-writes and cancellation also apply to scoped transfers. Report `path` stays relative to the configured source root;
+writes also apply to scoped transfers. Report `path` stays relative to the configured source root;
 new `source_path` and `destination_path` fields contain complete bucket-relative
 keys for auditing.
 

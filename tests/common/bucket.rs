@@ -7,8 +7,7 @@ use opendal::{
     OperationContext, Operator, raw::BytesContentRange, services::S3,
 };
 use storage_transfer_lib::{
-    CancellationToken, ObjectTask, Result, TransferConfig, TransferEngine, TransferLimits,
-    copy_object,
+    CopyOptions, ObjectTask, Result, TransferConfig, TransferEngine, TransferLimits, copy_object,
 };
 use tokio::sync::Notify;
 
@@ -28,7 +27,8 @@ pub enum Fault {
     Listing,
     Copy,
     Panic,
-    BlockRead,
+    ConcurrentRead,
+    SlowWrite,
     ExistingDestination,
     Throttled,
     UnavailableDestination,
@@ -54,6 +54,8 @@ struct State {
     objects: Vec<ObjectState>,
     ongoing: usize,
     peak: usize,
+    ongoing_reads: usize,
+    peak_reads: usize,
     failed_reads: usize,
     failed_writes: usize,
     aborts: usize,
@@ -64,7 +66,9 @@ pub struct TestBucket {
     state: Arc<Mutex<State>>,
     sizes: Arc<[usize]>,
     fault: Fault,
-    pub read_started: Arc<Notify>,
+    later_read: Arc<Notify>,
+    pub write_started: Arc<Notify>,
+    pub resume_write: Arc<Notify>,
     source_prefix: String,
     destination_prefix: String,
 }
@@ -83,13 +87,17 @@ impl TestBucket {
                     .collect(),
                 ongoing: 0,
                 peak: 0,
+                ongoing_reads: 0,
+                peak_reads: 0,
                 failed_reads: 0,
                 failed_writes: 0,
                 aborts: 0,
             })),
             sizes: sizes.into(),
             fault,
-            read_started: Arc::new(Notify::new()),
+            later_read: Arc::new(Notify::new()),
+            write_started: Arc::new(Notify::new()),
+            resume_write: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
         }
@@ -130,12 +138,17 @@ impl TestBucket {
     }
 
     pub fn engine(&self, limits: TransferLimits) -> TransferEngine {
+        self.engine_with_options(limits, CopyOptions::default())
+    }
+
+    pub fn engine_with_options(&self, limits: TransferLimits, copy: CopyOptions) -> TransferEngine {
         let (source, destination) = self.operators();
         TransferEngine::new(
             source,
             destination,
             TransferConfig {
                 limits,
+                copy,
                 ..TransferConfig::default()
             },
         )
@@ -144,6 +157,10 @@ impl TestBucket {
 
     // Copy one fixture object with a single HTTP permit shared by both operators.
     pub async fn copy(&self, index: usize) -> Result<()> {
+        self.copy_with_options(index, CopyOptions::default()).await
+    }
+
+    pub async fn copy_with_options(&self, index: usize, copy: CopyOptions) -> Result<()> {
         let (source, destination) = self.operators();
         let task = ObjectTask {
             path: format!("objects/{index}"),
@@ -155,9 +172,9 @@ impl TestBucket {
             &task,
             &TransferConfig {
                 limits: TransferLimits::new(1, 1).unwrap(),
+                copy,
                 ..TransferConfig::default()
             },
-            &CancellationToken::new(),
         )
         .await
     }
@@ -202,6 +219,28 @@ impl TestBucket {
         let state = self.state.lock().unwrap();
         assert_eq!(state.ongoing, 0);
         assert!(state.objects.iter().any(|object| !object.completed));
+    }
+
+    pub fn assert_concurrent_reads(&self, limit: usize) {
+        let state = self.state.lock().unwrap();
+        assert!(state.peak_reads > 1);
+        assert!(state.peak_reads <= limit);
+        assert_eq!(state.ongoing_reads, 0);
+    }
+
+    pub fn assert_bounded_read_ahead(&self, max_chunks: usize) {
+        let state = self.state.lock().unwrap();
+        // The first multipart PUT is blocked while the copy holds its second chunk.
+        let reads = state.objects[0].reads;
+        assert!(
+            reads > 2,
+            "expected reads ahead of the blocked writer, got {reads}"
+        );
+        assert!(
+            reads <= max_chunks,
+            "read-ahead exceeded its buffer bound: {reads}"
+        );
+        assert!(reads < self.sizes[0].div_ceil(BUFFER_SIZE));
     }
 
     pub fn assert_failures(&self, reads: usize, writes: usize, aborts: usize) {
@@ -277,15 +316,10 @@ impl TestBucket {
     async fn read(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
         if matches!(self.fault, Fault::Throttled) && self.state.lock().unwrap().failed_reads == 0 {
             self.state.lock().unwrap().failed_reads += 1;
-            self.read_started.notify_one();
             return Self::response(StatusCode::TOO_MANY_REQUESTS, "");
         }
         if matches!(self.fault, Fault::TimeoutRead) {
             self.state.lock().unwrap().failed_reads += 1;
-            std::future::pending::<()>().await;
-        }
-        if matches!(self.fault, Fault::BlockRead) {
-            self.read_started.notify_one();
             std::future::pending::<()>().await;
         }
         assert!(!request.headers().contains_key("if-match"));
@@ -298,6 +332,14 @@ impl TestBucket {
         let size = range.size().expect("expected a bounded range");
         assert!(size > 0 && size <= BUFFER_SIZE as u64);
         assert!(range.offset() + size <= self.sizes[index] as u64);
+        if matches!(self.fault, Fault::ConcurrentRead) {
+            // Force a later range to finish first; serial reads would time out.
+            if range.offset() == 0 {
+                self.later_read.notified().await;
+            } else {
+                self.later_read.notify_one();
+            }
+        }
         let range = range.to_content_range(self.sizes[index]).unwrap();
         self.state.lock().unwrap().objects[index].reads += 1;
         let bytes: Vec<u8> = range
@@ -399,29 +441,38 @@ impl TestBucket {
     }
 }
 
-// Track a request until its response stream is dropped, including cancellation and panic.
-struct ActiveRequest(Arc<Mutex<State>>);
+// Track a request until its response stream is dropped, including errors and panic.
+struct ActiveRequest(Arc<Mutex<State>>, bool);
 
 impl ActiveRequest {
-    fn new(state: Arc<Mutex<State>>) -> Self {
+    fn new(state: Arc<Mutex<State>>, is_read: bool) -> Self {
         {
             let mut state = state.lock().unwrap();
             state.ongoing += 1;
             state.peak = state.peak.max(state.ongoing);
+            if is_read {
+                state.ongoing_reads += 1;
+                state.peak_reads = state.peak_reads.max(state.ongoing_reads);
+            }
         }
-        Self(state)
+        Self(state, is_read)
     }
 }
 
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
-        self.0.lock().unwrap().ongoing -= 1;
+        let mut state = self.0.lock().unwrap();
+        state.ongoing -= 1;
+        if self.1 {
+            state.ongoing_reads -= 1;
+        }
     }
 }
 
 impl HttpTransport for TestBucket {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        let active = ActiveRequest::new(self.state.clone());
+        let is_read = request.method() == Method::GET && request.uri().path() != "/source";
+        let active = ActiveRequest::new(self.state.clone(), is_read);
         tokio::task::yield_now().await;
         let mut query: Vec<_> =
             form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()).collect();
@@ -472,15 +523,19 @@ impl HttpTransport for TestBucket {
                 ["", "destination", "objects", index],
                 [("partNumber", part), ("uploadId", "test-upload")],
             ) => {
-                if matches!(self.fault, Fault::AbortHang | Fault::AbortDenied) {
-                    self.read_started.notify_one();
-                    std::future::pending::<()>().await;
+                if matches!(self.fault, Fault::SlowWrite) && *part == "1" {
+                    self.write_started.notify_one();
+                    self.resume_write.notified().await;
                 }
-                self.write(
-                    index.parse().unwrap(),
-                    &request,
-                    Some(part.parse().unwrap()),
-                )
+                if matches!(self.fault, Fault::AbortHang | Fault::AbortDenied) {
+                    Self::response(StatusCode::FORBIDDEN, "")
+                } else {
+                    self.write(
+                        index.parse().unwrap(),
+                        &request,
+                        Some(part.parse().unwrap()),
+                    )
+                }
             }
             (
                 &Method::POST,
