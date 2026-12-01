@@ -8,7 +8,7 @@ use opendal::{
     Operator,
     services::{Fs, S3},
 };
-use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
+use storage_transfer_lib::{ReadConfig, TransferConfig, TransferEngine};
 
 fn bucket(endpoint: &str, name: &str, root: &str) -> Operator {
     Operator::new(
@@ -32,14 +32,19 @@ fn local(path: &Path) -> Operator {
 }
 
 async fn transfer(source: Operator, destination: Operator) {
-    let mut engine = TransferEngine::new(source, destination, TransferConfig::default()).unwrap();
-    let summary = tokio::time::timeout(
-        Duration::from_secs(30),
-        engine.run(&CancellationToken::new()),
-    )
-    .await
-    .expect("transfer timed out")
-    .unwrap();
+    let config = TransferConfig {
+        chunk_size: 5 * 1024 * 1024,
+        read: ReadConfig {
+            concurrency: 4,
+            prefetch: 2,
+        },
+        ..TransferConfig::default()
+    };
+    let mut engine = TransferEngine::new(source, destination, config).unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(30), engine.run())
+        .await
+        .expect("transfer timed out")
+        .unwrap();
     assert_eq!(summary.copied_objects, 3);
 }
 
@@ -57,16 +62,11 @@ async fn transfers_folders_over_s3_http() {
     let service = builder.build().into_shared();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let shutdown = CancellationToken::new();
-    let stop = shutdown.clone();
     let mut server = JoinSet::new();
     server.spawn(async move {
         let mut connections = JoinSet::new();
         loop {
-            let (socket, _) = tokio::select! {
-                _ = stop.cancelled() => break,
-                result = listener.accept() => result.unwrap(),
-            };
+            let (socket, _) = listener.accept().await.unwrap();
             let service = service.clone();
             connections.spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -74,7 +74,6 @@ async fn transfers_folders_over_s3_http() {
                     .await;
             });
         }
-        connections.shutdown().await;
     });
     let input = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
@@ -117,6 +116,5 @@ async fn transfers_folders_over_s3_http() {
         Some("integration")
     );
 
-    shutdown.cancel();
-    server.join_next().await.unwrap().unwrap();
+    server.shutdown().await;
 }

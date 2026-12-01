@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use opendal::{Operator, services::Fs};
-use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
+use storage_transfer_lib::{TransferConfig, TransferEngine};
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
@@ -28,10 +28,7 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
         TransferConfig::default(),
     )
     .unwrap();
-    engine
-        .run_with_report(&CancellationToken::new(), &report)
-        .await
-        .unwrap();
+    engine.run_with_report(&report).await.unwrap();
     for (path, data) in &files {
         assert_eq!(
             tokio::fs::read(directory.path().join("output").join(path))
@@ -73,7 +70,7 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
         destination.write("file", "original").await.unwrap();
         let mut engine =
             TransferEngine::new(source, destination.clone(), TransferConfig::default()).unwrap();
-        assert!(engine.run(&CancellationToken::new()).await.is_err());
+        assert!(engine.run().await.is_err());
         assert_eq!(
             destination.read("file").await.unwrap().to_bytes().as_ref(),
             b"original"
@@ -88,7 +85,7 @@ async fn copies_memory_objects_to_a_directory() {
     let destination = tempfile::tempdir().unwrap();
     let mut engine =
         TransferEngine::new(source, local(destination.path()), TransferConfig::default()).unwrap();
-    engine.run(&CancellationToken::new()).await.unwrap();
+    engine.run().await.unwrap();
     assert_eq!(
         tokio::fs::read(destination.path().join("nested/file"))
             .await

@@ -52,7 +52,7 @@ impl Report {
             source_path: full_path(source, &task.path),
             destination_path: full_path(destination, &task.path),
             bytes: task.metadata.content_length(),
-            status: result.as_ref().err().map_or("copied", status),
+            status: if result.is_ok() { "copied" } else { "failed" },
             error: result.as_ref().err().map(ToString::to_string),
         })
         .await
@@ -88,11 +88,4 @@ fn full_path(operator: &Operator, path: &str) -> String {
         root.trim_start_matches('/')
     };
     format!("{root}{path}")
-}
-
-fn status(error: &Error) -> &'static str {
-    match error {
-        Error::Cancelled => "cancelled",
-        _ => "failed",
-    }
 }

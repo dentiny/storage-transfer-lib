@@ -2,13 +2,13 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::{StreamExt, stream};
 use http::{Method, Request, Response, StatusCode};
+use more_asserts::{assert_gt, assert_le, assert_lt};
 use opendal::{
     Buffer, BytesRange, HttpBody, HttpTransport, HttpTransporter, MetadataBuilder,
     OperationContext, Operator, raw::BytesContentRange, services::S3,
 };
 use storage_transfer_lib::{
-    CancellationToken, ObjectTask, Result, TransferConfig, TransferEngine, TransferLimits,
-    copy_object,
+    ObjectTask, Result, TransferConfig, TransferEngine, TransferLimits, copy_object,
 };
 use tokio::sync::Notify;
 
@@ -28,7 +28,8 @@ pub enum Fault {
     Listing,
     Copy,
     Panic,
-    BlockRead,
+    ConcurrentRead,
+    SlowWrite,
     ExistingDestination,
     Throttled,
     UnavailableDestination,
@@ -64,7 +65,10 @@ pub struct TestBucket {
     state: Arc<Mutex<State>>,
     sizes: Arc<[usize]>,
     fault: Fault,
-    pub read_started: Arc<Notify>,
+    chunk_size: usize,
+    later_read: Arc<Notify>,
+    pub write_started: Arc<Notify>,
+    pub resume_write: Arc<Notify>,
     source_prefix: String,
     destination_prefix: String,
 }
@@ -89,10 +93,18 @@ impl TestBucket {
             })),
             sizes: sizes.into(),
             fault,
-            read_started: Arc::new(Notify::new()),
+            chunk_size: BUFFER_SIZE,
+            later_read: Arc::new(Notify::new()),
+            write_started: Arc::new(Notify::new()),
+            resume_write: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
         }
+    }
+
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = chunk_size;
+        self
     }
 
     pub fn with_prefixes(mut self, source: &str, destination: &str) -> Self {
@@ -130,36 +142,38 @@ impl TestBucket {
     }
 
     pub fn engine(&self, limits: TransferLimits) -> TransferEngine {
+        self.engine_with_config(TransferConfig {
+            limits,
+            chunk_size: self.chunk_size,
+            ..TransferConfig::default()
+        })
+    }
+
+    pub fn engine_with_config(&self, config: TransferConfig) -> TransferEngine {
         let (source, destination) = self.operators();
-        TransferEngine::new(
-            source,
-            destination,
-            TransferConfig {
-                limits,
-                ..TransferConfig::default()
-            },
-        )
-        .unwrap()
+        TransferEngine::new(source, destination, config).unwrap()
     }
 
     // Copy one fixture object with a single HTTP permit shared by both operators.
     pub async fn copy(&self, index: usize) -> Result<()> {
+        self.copy_with_config(
+            index,
+            TransferConfig {
+                limits: TransferLimits::new(1, 1).unwrap(),
+                chunk_size: self.chunk_size,
+                ..TransferConfig::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn copy_with_config(&self, index: usize, config: TransferConfig) -> Result<()> {
         let (source, destination) = self.operators();
         let task = ObjectTask {
             path: format!("objects/{index}"),
             metadata: MetadataBuilder::file(self.sizes[index] as u64).build(),
         };
-        copy_object(
-            &source,
-            &destination,
-            &task,
-            &TransferConfig {
-                limits: TransferLimits::new(1, 1).unwrap(),
-                ..TransferConfig::default()
-            },
-            &CancellationToken::new(),
-        )
-        .await
+        copy_object(&source, &destination, &task, &config).await
     }
 
     pub fn assert_completed(&self, http_limit: usize) {
@@ -167,11 +181,11 @@ impl TestBucket {
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
             assert!(object.completed);
             assert_eq!(object.written, size);
-            assert_eq!(object.reads, size.div_ceil(BUFFER_SIZE));
+            assert_eq!(object.reads, size.div_ceil(self.chunk_size));
             assert_eq!(
                 object.parts,
-                if size > BUFFER_SIZE {
-                    size.div_ceil(BUFFER_SIZE)
+                if size > self.chunk_size {
+                    size.div_ceil(self.chunk_size)
                 } else {
                     0
                 }
@@ -179,9 +193,9 @@ impl TestBucket {
             assert!(!object.aborted);
         }
         assert_eq!(state.ongoing, 0);
-        assert!(state.peak <= http_limit);
+        assert_le!(state.peak, http_limit);
         if self.sizes.len() > 1 && http_limit > 1 {
-            assert!(state.peak > 1);
+            assert_gt!(state.peak, 1);
         }
     }
 
@@ -193,7 +207,7 @@ impl TestBucket {
                 Some(b"original destination data".as_slice())
             );
             assert!(!object.completed);
-            assert_eq!(object.aborted, size > BUFFER_SIZE);
+            assert_eq!(object.aborted, size > self.chunk_size);
         }
         assert_eq!(state.ongoing, 0);
     }
@@ -202,6 +216,15 @@ impl TestBucket {
         let state = self.state.lock().unwrap();
         assert_eq!(state.ongoing, 0);
         assert!(state.objects.iter().any(|object| !object.completed));
+    }
+
+    pub fn assert_bounded_read_ahead(&self, max_chunks: usize) {
+        let state = self.state.lock().unwrap();
+        // The first multipart PUT is blocked while the copy holds its second chunk.
+        let reads = state.objects[0].reads;
+        assert_gt!(reads, 2);
+        assert_le!(reads, max_chunks);
+        assert_lt!(reads, self.sizes[0].div_ceil(self.chunk_size));
     }
 
     pub fn assert_failures(&self, reads: usize, writes: usize, aborts: usize) {
@@ -228,7 +251,7 @@ impl TestBucket {
         assert!(param("delimiter").is_none());
         let start: usize = param("continuation-token").unwrap_or("0").parse().unwrap();
         let limit: usize = param("max-keys").unwrap().parse().unwrap();
-        assert!(limit > 0);
+        assert_gt!(limit, 0);
         if matches!(self.fault, Fault::Listing) && start > 0 {
             return Self::response(
                 StatusCode::FORBIDDEN,
@@ -277,15 +300,10 @@ impl TestBucket {
     async fn read(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
         if matches!(self.fault, Fault::Throttled) && self.state.lock().unwrap().failed_reads == 0 {
             self.state.lock().unwrap().failed_reads += 1;
-            self.read_started.notify_one();
             return Self::response(StatusCode::TOO_MANY_REQUESTS, "");
         }
         if matches!(self.fault, Fault::TimeoutRead) {
             self.state.lock().unwrap().failed_reads += 1;
-            std::future::pending::<()>().await;
-        }
-        if matches!(self.fault, Fault::BlockRead) {
-            self.read_started.notify_one();
             std::future::pending::<()>().await;
         }
         assert!(!request.headers().contains_key("if-match"));
@@ -296,8 +314,17 @@ impl TestBucket {
             .unwrap();
         assert!(!range.is_suffix());
         let size = range.size().expect("expected a bounded range");
-        assert!(size > 0 && size <= BUFFER_SIZE as u64);
-        assert!(range.offset() + size <= self.sizes[index] as u64);
+        assert_gt!(size, 0);
+        assert_le!(size, self.chunk_size as u64);
+        assert_le!(range.offset() + size, self.sizes[index] as u64);
+        if matches!(self.fault, Fault::ConcurrentRead) {
+            // Force a later range to finish first; serial reads would time out.
+            if range.offset() == 0 {
+                self.later_read.notified().await;
+            } else {
+                self.later_read.notify_one();
+            }
+        }
         let range = range.to_content_range(self.sizes[index]).unwrap();
         self.state.lock().unwrap().objects[index].reads += 1;
         let bytes: Vec<u8> = range
@@ -339,7 +366,7 @@ impl TestBucket {
             }
             object.completed = true;
         }
-        assert!(request.body().len() <= BUFFER_SIZE);
+        assert_le!(request.body().len(), self.chunk_size);
         for (offset, byte) in request.body().to_bytes().iter().enumerate() {
             assert_eq!(*byte, ((index + object.written + offset) % 251) as u8);
         }
@@ -363,7 +390,7 @@ impl TestBucket {
             return response;
         }
         assert_eq!(object.written, self.sizes[index]);
-        assert_eq!(object.parts, self.sizes[index].div_ceil(BUFFER_SIZE));
+        assert_eq!(object.parts, self.sizes[index].div_ceil(self.chunk_size));
         assert!(!object.completed);
         object.completed = true;
         Self::response(
@@ -399,7 +426,7 @@ impl TestBucket {
     }
 }
 
-// Track a request until its response stream is dropped, including cancellation and panic.
+// Track a request until its response stream is dropped, including errors and panic.
 struct ActiveRequest(Arc<Mutex<State>>);
 
 impl ActiveRequest {
@@ -472,15 +499,19 @@ impl HttpTransport for TestBucket {
                 ["", "destination", "objects", index],
                 [("partNumber", part), ("uploadId", "test-upload")],
             ) => {
-                if matches!(self.fault, Fault::AbortHang | Fault::AbortDenied) {
-                    self.read_started.notify_one();
-                    std::future::pending::<()>().await;
+                if matches!(self.fault, Fault::SlowWrite) && *part == "1" {
+                    self.write_started.notify_one();
+                    self.resume_write.notified().await;
                 }
-                self.write(
-                    index.parse().unwrap(),
-                    &request,
-                    Some(part.parse().unwrap()),
-                )
+                if matches!(self.fault, Fault::AbortHang | Fault::AbortDenied) {
+                    Self::response(StatusCode::FORBIDDEN, "")
+                } else {
+                    self.write(
+                        index.parse().unwrap(),
+                        &request,
+                        Some(part.parse().unwrap()),
+                    )
+                }
             }
             (
                 &Method::POST,

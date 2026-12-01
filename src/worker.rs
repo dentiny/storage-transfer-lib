@@ -6,14 +6,15 @@ use tokio::sync::{Mutex, mpsc, watch};
 use crate::copy::copy_prepared;
 use crate::report::Report;
 
-use crate::{CancellationToken, Error, ObjectTask, Result, TransferProgress};
+use crate::{ObjectTask, ReadConfig, Result, TransferProgress};
 
 #[derive(Clone)]
 pub(crate) struct CopyWorker {
     pub source: Operator,
     pub destination: Operator,
     pub queue: Arc<Mutex<mpsc::Receiver<ObjectTask>>>,
-    pub cancellation: CancellationToken,
+    pub read: ReadConfig,
+    pub chunk_size: usize,
     pub progress: watch::Sender<TransferProgress>,
     pub report: Option<Report>,
 }
@@ -21,16 +22,18 @@ pub(crate) struct CopyWorker {
 impl CopyWorker {
     pub async fn run(self) -> Result<()> {
         loop {
-            let task = tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return Err(Error::Cancelled),
-                task = async { self.queue.lock().await.recv().await } => task,
-            };
+            let task = self.queue.lock().await.recv().await;
             let Some(task) = task else {
                 return Ok(());
             };
-            let result =
-                copy_prepared(&self.source, &self.destination, &task, &self.cancellation).await;
+            let result = copy_prepared(
+                &self.source,
+                &self.destination,
+                &task,
+                self.read,
+                self.chunk_size,
+            )
+            .await;
             if result.is_ok() {
                 self.progress.send_modify(|progress| {
                     progress.copied_objects += 1;
