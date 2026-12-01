@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Report logical `read_bytes` incrementally during copying and retain them in final reports on failure.
 - Configure the shared read/write chunk size with `TransferConfig::chunk_size` (8 MiB by default).
 - Remove transfer cancellation tokens, `Error::Cancelled`, and the `cancelled` report status. Call `run()` or `run_with_report(path)` without a token; `copy_object` also no longer takes a token.
 - Stop listing and discard queued work after an error, then wait for active copies to finish and preserve the first error.

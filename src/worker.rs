@@ -32,6 +32,7 @@ impl CopyWorker {
                 &task,
                 self.read,
                 self.chunk_size,
+                Some(&self.progress),
             )
             .await;
             if result.is_ok() {

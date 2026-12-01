@@ -1,10 +1,14 @@
 use futures_util::TryStreamExt;
 use opendal::options::{ReaderOptions, WriteOptions};
 use opendal::{Capability, Metadata, Operator, Reader, Writer};
+use tokio::sync::watch;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
-use crate::{Error, HttpConcurrencyLimitLayer, ObjectTask, ReadConfig, Result, TransferConfig};
+use crate::{
+    Error, HttpConcurrencyLimitLayer, ObjectTask, ReadConfig, Result, TransferConfig,
+    TransferProgress,
+};
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
 pub async fn copy_object(
@@ -21,6 +25,7 @@ pub async fn copy_object(
         task,
         config.read,
         config.chunk_size,
+        None,
     )
     .await
 }
@@ -31,6 +36,7 @@ pub(crate) async fn copy_prepared(
     task: &ObjectTask,
     read: ReadConfig,
     chunk_size: usize,
+    progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
     validate_copy(source, destination, task, chunk_size)?;
     // Listing may omit metadata that needs to be preserved on writes.
@@ -52,7 +58,7 @@ pub(crate) async fn copy_prepared(
             write_options(&metadata, destination.info().capability(), chunk_size),
         )
         .await?;
-    if let Err(error) = write_data(reader, &mut writer, task).await {
+    if let Err(error) = write_data(reader, &mut writer, task, progress).await {
         return abort(&mut writer, error).await;
     }
 
@@ -63,7 +69,12 @@ pub(crate) async fn copy_prepared(
     Ok(())
 }
 
-async fn write_data(reader: Reader, writer: &mut Writer, task: &ObjectTask) -> Result<()> {
+async fn write_data(
+    reader: Reader,
+    writer: &mut Writer,
+    task: &ObjectTask,
+    progress: Option<&watch::Sender<TransferProgress>>,
+) -> Result<()> {
     let size = task.metadata.content_length();
     if size == 0 {
         return Ok(());
@@ -72,6 +83,9 @@ async fn write_data(reader: Reader, writer: &mut Writer, task: &ObjectTask) -> R
     // Drop it before aborting the writer on error, releasing pending read requests.
     let mut stream = reader.into_stream(0..size).await?;
     while let Some(buffer) = stream.try_next().await? {
+        if let Some(progress) = progress {
+            progress.send_modify(|progress| progress.read_bytes += buffer.len() as u64);
+        }
         // Let the bounded retry finish so abort retains the underlying writer state.
         writer.write(buffer).await?;
     }

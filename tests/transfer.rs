@@ -2,6 +2,7 @@
 mod common;
 
 use common::{BUFFER_SIZE, Fault, TestBucket};
+use more_asserts::{assert_gt, assert_lt};
 use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress};
 
 #[tokio::test]
@@ -18,6 +19,7 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
     let bucket = TestBucket::new(&[10 * BUFFER_SIZE + 13], Fault::SlowWrite)
         .with_chunk_size(config.chunk_size);
     let mut engine = bucket.engine_with_config(config);
+    let progress = engine.subscribe();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let run = engine.run();
         tokio::pin!(run);
@@ -29,6 +31,10 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
+        let snapshot = *progress.borrow();
+        assert_gt!(snapshot.read_bytes, 0);
+        assert_lt!(snapshot.read_bytes, (10 * BUFFER_SIZE + 13) as u64);
+        assert_eq!(snapshot.copied_bytes, 0);
         bucket.assert_bounded_read_ahead(config.read.concurrency + config.read.prefetch + 2);
         bucket.resume_write.notify_one();
         run.await.unwrap();
@@ -162,6 +168,7 @@ async fn transfers_bucket_with_shared_http_limit() {
                 summary,
                 TransferProgress {
                     listed_objects: sizes.len() as u64,
+                    read_bytes: sizes.iter().sum::<usize>() as u64,
                     copied_objects: sizes.len() as u64,
                     copied_bytes: sizes.iter().sum::<usize>() as u64,
                 }
@@ -196,6 +203,7 @@ async fn retries_both_operators() {
         let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
         let summary = engine.run().await.unwrap();
         assert_eq!(summary.copied_objects, 1);
+        assert_eq!(summary.read_bytes, size as u64);
         bucket.assert_completed(1);
         bucket.assert_failures(1, 1, 0);
     }
@@ -225,10 +233,10 @@ async fn write_failure_attempts_cleanup_and_preserves_first_error() {
 
 #[tokio::test(start_paused = true)]
 async fn reports_completed_and_incomplete_objects() {
-    for (fault, expected) in [
-        (Fault::None, "copied"),
-        (Fault::UnavailableDestination, "failed"),
-        (Fault::TimeoutRead, "failed"),
+    for (fault, expected, read_bytes) in [
+        (Fault::None, "copied", 17),
+        (Fault::UnavailableDestination, "failed", 17),
+        (Fault::TimeoutRead, "failed", 0),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("report.jsonl");
@@ -256,6 +264,7 @@ async fn reports_completed_and_incomplete_objects() {
         assert_eq!(records[0]["path"], "objects/0");
         assert_eq!(records[0]["status"], expected);
         assert_eq!(records[1]["type"], "finished");
+        assert_eq!(records[1]["progress"]["read_bytes"], read_bytes);
         assert_eq!(
             records[1]["progress"]["copied_objects"],
             u64::from(expected == "copied")

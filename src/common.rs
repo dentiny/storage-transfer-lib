@@ -13,6 +13,8 @@ pub struct ObjectTask {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct TransferProgress {
     pub listed_objects: u64,
+    /// Logical bytes delivered to copy workers, including copies that later fail.
+    pub read_bytes: u64,
     // Counted after the destination writer closes successfully.
     pub copied_objects: u64,
     pub copied_bytes: u64,
