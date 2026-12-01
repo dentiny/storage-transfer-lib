@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::{StreamExt, stream};
 use http::{Method, Request, Response, StatusCode};
+use more_asserts::{assert_gt, assert_le, assert_lt};
 use opendal::{
     Buffer, BytesRange, HttpBody, HttpTransport, HttpTransporter, MetadataBuilder,
     OperationContext, Operator, raw::BytesContentRange, services::S3,
@@ -192,9 +193,9 @@ impl TestBucket {
             assert!(!object.aborted);
         }
         assert_eq!(state.ongoing, 0);
-        assert!(state.peak <= http_limit);
+        assert_le!(state.peak, http_limit);
         if self.sizes.len() > 1 && http_limit > 1 {
-            assert!(state.peak > 1);
+            assert_gt!(state.peak, 1);
         }
     }
 
@@ -221,15 +222,9 @@ impl TestBucket {
         let state = self.state.lock().unwrap();
         // The first multipart PUT is blocked while the copy holds its second chunk.
         let reads = state.objects[0].reads;
-        assert!(
-            reads > 2,
-            "expected reads ahead of the blocked writer, got {reads}"
-        );
-        assert!(
-            reads <= max_chunks,
-            "read-ahead exceeded its buffer bound: {reads}"
-        );
-        assert!(reads < self.sizes[0].div_ceil(self.chunk_size));
+        assert_gt!(reads, 2);
+        assert_le!(reads, max_chunks);
+        assert_lt!(reads, self.sizes[0].div_ceil(self.chunk_size));
     }
 
     pub fn assert_failures(&self, reads: usize, writes: usize, aborts: usize) {
@@ -256,7 +251,7 @@ impl TestBucket {
         assert!(param("delimiter").is_none());
         let start: usize = param("continuation-token").unwrap_or("0").parse().unwrap();
         let limit: usize = param("max-keys").unwrap().parse().unwrap();
-        assert!(limit > 0);
+        assert_gt!(limit, 0);
         if matches!(self.fault, Fault::Listing) && start > 0 {
             return Self::response(
                 StatusCode::FORBIDDEN,
@@ -319,8 +314,9 @@ impl TestBucket {
             .unwrap();
         assert!(!range.is_suffix());
         let size = range.size().expect("expected a bounded range");
-        assert!(size > 0 && size <= self.chunk_size as u64);
-        assert!(range.offset() + size <= self.sizes[index] as u64);
+        assert_gt!(size, 0);
+        assert_le!(size, self.chunk_size as u64);
+        assert_le!(range.offset() + size, self.sizes[index] as u64);
         if matches!(self.fault, Fault::ConcurrentRead) {
             // Force a later range to finish first; serial reads would time out.
             if range.offset() == 0 {
@@ -370,7 +366,7 @@ impl TestBucket {
             }
             object.completed = true;
         }
-        assert!(request.body().len() <= self.chunk_size);
+        assert_le!(request.body().len(), self.chunk_size);
         for (offset, byte) in request.body().to_bytes().iter().enumerate() {
             assert_eq!(*byte, ((index + object.written + offset) % 251) as u8);
         }
