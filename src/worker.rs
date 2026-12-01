@@ -12,6 +12,7 @@ use crate::{CancellationToken, Error, ObjectTask, Result, TransferProgress};
 pub(crate) struct CopyWorker {
     pub source: Operator,
     pub destination: Operator,
+    pub chunk_size: usize,
     pub queue: Arc<Mutex<mpsc::Receiver<ObjectTask>>>,
     pub cancellation: CancellationToken,
     pub progress: watch::Sender<TransferProgress>,
@@ -29,8 +30,14 @@ impl CopyWorker {
             let Some(task) = task else {
                 return Ok(());
             };
-            let result =
-                copy_prepared(&self.source, &self.destination, &task, &self.cancellation).await;
+            let result = copy_prepared(
+                &self.source,
+                &self.destination,
+                &task,
+                self.chunk_size,
+                &self.cancellation,
+            )
+            .await;
             if result.is_ok() {
                 self.progress.send_modify(|progress| {
                     progress.copied_objects += 1;

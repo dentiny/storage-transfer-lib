@@ -132,6 +132,7 @@ Create a configuration with `TransferConfig::default()` and override the fields 
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
 | `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
+| `chunk_size` | 8 MiB | Maximum bytes per read and target write chunk size |
 | `operation_timeout` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
 | `io_timeout` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
 | `max_retries` | 2 | Additional attempts after the first attempt; `0` disables retries |
@@ -139,6 +140,10 @@ Create a configuration with `TransferConfig::default()` and override the fields 
 | `max_retry_delay` | 1 second | Maximum retry delay |
 
 Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `max_retry_delay` must be at least `retry_delay`.
+
+Set `chunk_size` in bytes, for example `chunk_size: 16 * 1024 * 1024`. It must be
+positive and within the destination’s streaming write limits (5 MiB to 5 GiB for S3).
+S3 objects must fit within 10,000 chunks.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 

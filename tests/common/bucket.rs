@@ -64,6 +64,7 @@ pub struct TestBucket {
     state: Arc<Mutex<State>>,
     sizes: Arc<[usize]>,
     fault: Fault,
+    chunk_size: usize,
     pub read_started: Arc<Notify>,
     source_prefix: String,
     destination_prefix: String,
@@ -89,10 +90,16 @@ impl TestBucket {
             })),
             sizes: sizes.into(),
             fault,
+            chunk_size: BUFFER_SIZE,
             read_started: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
         }
+    }
+
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = chunk_size;
+        self
     }
 
     pub fn with_prefixes(mut self, source: &str, destination: &str) -> Self {
@@ -136,6 +143,7 @@ impl TestBucket {
             destination,
             TransferConfig {
                 limits,
+                chunk_size: self.chunk_size,
                 ..TransferConfig::default()
             },
         )
@@ -155,6 +163,7 @@ impl TestBucket {
             &task,
             &TransferConfig {
                 limits: TransferLimits::new(1, 1).unwrap(),
+                chunk_size: self.chunk_size,
                 ..TransferConfig::default()
             },
             &CancellationToken::new(),
@@ -167,11 +176,11 @@ impl TestBucket {
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
             assert!(object.completed);
             assert_eq!(object.written, size);
-            assert_eq!(object.reads, size.div_ceil(BUFFER_SIZE));
+            assert_eq!(object.reads, size.div_ceil(self.chunk_size));
             assert_eq!(
                 object.parts,
-                if size > BUFFER_SIZE {
-                    size.div_ceil(BUFFER_SIZE)
+                if size > self.chunk_size {
+                    size.div_ceil(self.chunk_size)
                 } else {
                     0
                 }
@@ -193,7 +202,7 @@ impl TestBucket {
                 Some(b"original destination data".as_slice())
             );
             assert!(!object.completed);
-            assert_eq!(object.aborted, size > BUFFER_SIZE);
+            assert_eq!(object.aborted, size > self.chunk_size);
         }
         assert_eq!(state.ongoing, 0);
     }
@@ -296,7 +305,7 @@ impl TestBucket {
             .unwrap();
         assert!(!range.is_suffix());
         let size = range.size().expect("expected a bounded range");
-        assert!(size > 0 && size <= BUFFER_SIZE as u64);
+        assert!(size > 0 && size <= self.chunk_size as u64);
         assert!(range.offset() + size <= self.sizes[index] as u64);
         let range = range.to_content_range(self.sizes[index]).unwrap();
         self.state.lock().unwrap().objects[index].reads += 1;
@@ -339,7 +348,7 @@ impl TestBucket {
             }
             object.completed = true;
         }
-        assert!(request.body().len() <= BUFFER_SIZE);
+        assert!(request.body().len() <= self.chunk_size);
         for (offset, byte) in request.body().to_bytes().iter().enumerate() {
             assert_eq!(*byte, ((index + object.written + offset) % 251) as u8);
         }
@@ -363,7 +372,7 @@ impl TestBucket {
             return response;
         }
         assert_eq!(object.written, self.sizes[index]);
-        assert_eq!(object.parts, self.sizes[index].div_ceil(BUFFER_SIZE));
+        assert_eq!(object.parts, self.sizes[index].div_ceil(self.chunk_size));
         assert!(!object.completed);
         object.completed = true;
         Self::response(

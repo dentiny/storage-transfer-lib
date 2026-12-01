@@ -18,6 +18,7 @@ pub struct TransferEngine {
     source: Operator,
     destination: Operator,
     limits: TransferLimits,
+    chunk_size: usize,
     progress: watch::Sender<TransferProgress>,
 }
 
@@ -25,13 +26,14 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         let limits = config.limits;
-        validate_transfer(&source, &destination)?;
+        validate_transfer(&source, &destination, config.chunk_size)?;
         let layer = HttpConcurrencyLimitLayer::new(limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
         Ok(Self {
             source: with_policies(source.layer(layer.clone()), &config),
             destination: with_policies(destination.layer(layer), &config),
             limits,
+            chunk_size: config.chunk_size,
             progress,
         })
     }
@@ -81,6 +83,7 @@ impl TransferEngine {
         let worker = CopyWorker {
             source: self.source.clone(),
             destination: self.destination.clone(),
+            chunk_size: self.chunk_size,
             queue: Arc::new(Mutex::new(queue)),
             cancellation: cancellation.clone(),
             progress: self.progress.clone(),

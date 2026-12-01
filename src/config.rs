@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 const MAX_LIST_PAGE_SIZE: usize = 1000;
 const MAX_COPY_WORKERS: usize = 32;
-pub(crate) const COPY_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_COPY_PARTS: u64 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +70,8 @@ impl Default for TransferLimits {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferConfig {
     pub limits: TransferLimits,
+    /// Maximum bytes per read and target size for each write chunk.
+    pub chunk_size: usize,
     pub operation_timeout: Duration,
     pub io_timeout: Duration,
     // Additional attempts after the initial attempt; zero disables retries.
@@ -82,6 +84,7 @@ impl Default for TransferConfig {
     fn default() -> Self {
         Self {
             limits: TransferLimits::default(),
+            chunk_size: DEFAULT_CHUNK_SIZE,
             operation_timeout: DEFAULT_OPERATION_TIMEOUT,
             io_timeout: DEFAULT_OPERATION_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
