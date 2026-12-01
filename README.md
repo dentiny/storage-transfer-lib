@@ -4,6 +4,12 @@ A Rust library for copying files between S3-compatible buckets and local filesys
 
 The engine recursively lists file objects into a bounded queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes and retries.
 
+**Source files must remain unchanged for the entire transfer**, including listing
+and copying. This includes contents, sizes, names, copied metadata and the set of files
+under the source root. The caller must enforce this: the library does not use
+conditional source reads or detect changes. Modifying the source during a run can
+produce incomplete or inconsistent output even when the run succeeds.
+
 ## Setup
 
 Requires Rust 1.91 or newer and a Tokio runtime. Add these dependencies to your application's `Cargo.toml`:
@@ -104,11 +110,10 @@ engine.run(&CancellationToken::new()).await?;
 
 `/data/input/nested/a.csv` maps to `/data/output/nested/a.csv`. Either endpoint
 can also be an S3 operator. All listing and I/O use OpenDAL; capabilities select
-conditional reads and supported metadata. Without conditional reads, the engine
-checks size and available source revision metadata around copying.
+the metadata supported by the destination.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
-Supply stable, non-overlapping roots and an existing source directory. Link and
+Supply non-overlapping roots and an existing source directory. Link and
 path semantics follow OpenDAL; use UTF-8 names without leading/trailing whitespace.
 Empty directories, permissions, ownership and timestamps are not preserved.
 Use `Fs` without `atomic_write_dir` for create-only writes. Failed or cancelled
@@ -169,6 +174,6 @@ this library adds no filesystem-style prefix validation.
 
 The caller chooses the source and destination buckets. The library does not infer
 bucket identity from operator names or compare directory overlap. Create-only
-writes, conditional source reads and cancellation also apply to scoped transfers. Report `path` stays relative to the configured source root;
+writes and cancellation also apply to scoped transfers. Report `path` stays relative to the configured source root;
 new `source_path` and `destination_path` fields contain complete bucket-relative
 keys for auditing.

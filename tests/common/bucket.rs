@@ -1,5 +1,3 @@
-use std::io::Write;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{StreamExt, stream};
@@ -34,7 +32,6 @@ pub enum Fault {
     ExistingDestination,
     Throttled,
     UnavailableDestination,
-    SourceChanged,
     TimeoutRead,
     AbortHang,
     AbortDenied,
@@ -71,7 +68,6 @@ pub struct TestBucket {
     source_prefix: String,
     destination_prefix: String,
     metadata: bool,
-    source_mutation: Option<PathBuf>,
 }
 
 impl TestBucket {
@@ -98,7 +94,6 @@ impl TestBucket {
             source_prefix: String::new(),
             destination_prefix: String::new(),
             metadata: true,
-            source_mutation: None,
         }
     }
 
@@ -114,11 +109,6 @@ impl TestBucket {
 
     pub fn without_metadata(mut self) -> Self {
         self.metadata = false;
-        self
-    }
-
-    pub fn with_source_mutation(mut self, path: PathBuf) -> Self {
-        self.source_mutation = Some(path);
         self
     }
 
@@ -162,11 +152,9 @@ impl TestBucket {
     // Copy one fixture object with a single HTTP permit shared by both operators.
     pub async fn copy(&self, index: usize) -> Result<()> {
         let (source, destination) = self.operators();
-        let mut metadata = MetadataBuilder::file(self.sizes[index] as u64);
-        metadata.etag(ETAG);
         let task = ObjectTask {
             path: format!("objects/{index}"),
-            metadata: metadata.build(),
+            metadata: MetadataBuilder::file(self.sizes[index] as u64).build(),
         };
         copy_object(
             &source,
@@ -275,11 +263,11 @@ impl TestBucket {
     }
 
     fn stat(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
-        assert_eq!(request.headers()["if-match"], ETAG);
+        assert!(!request.headers().contains_key("if-match"));
         if index == 0 {
             match self.fault {
                 Fault::Panic => panic!("injected worker panic"),
-                Fault::Copy => return Self::response(StatusCode::PRECONDITION_FAILED, ""),
+                Fault::Copy => return Self::response(StatusCode::FORBIDDEN, ""),
                 _ => {}
             }
         }
@@ -296,9 +284,6 @@ impl TestBucket {
     }
 
     async fn read(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
-        if matches!(self.fault, Fault::SourceChanged) {
-            return Self::response(StatusCode::PRECONDITION_FAILED, "");
-        }
         if matches!(self.fault, Fault::Throttled) && self.state.lock().unwrap().failed_reads == 0 {
             self.state.lock().unwrap().failed_reads += 1;
             self.read_started.notify_one();
@@ -312,7 +297,7 @@ impl TestBucket {
             self.read_started.notify_one();
             std::future::pending::<()>().await;
         }
-        assert_eq!(request.headers()["if-match"], ETAG);
+        assert!(!request.headers().contains_key("if-match"));
         let range: BytesRange = request.headers()["range"]
             .to_str()
             .unwrap()
@@ -355,16 +340,6 @@ impl TestBucket {
         if let Some(part) = part {
             assert!(!object.completed);
             assert_eq!(part, object.parts + 1);
-            if part == 1
-                && let Some(path) = &self.source_mutation
-            {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .unwrap()
-                    .write_all(b"changed")
-                    .unwrap();
-            }
             object.parts += 1;
         } else {
             self.check_metadata(request);

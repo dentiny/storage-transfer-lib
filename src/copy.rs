@@ -3,7 +3,7 @@ use opendal::{Capability, Metadata, Operator, Reader, Writer};
 
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
-use crate::validation::{validate_config, validate_copy, validate_revision, validate_source};
+use crate::validation::{validate_config, validate_copy};
 use crate::{
     CancellationToken, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
 };
@@ -34,27 +34,17 @@ pub(crate) async fn copy_prepared(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     validate_copy(source, destination, task)?;
-    let mut stat = source.stat_with(&task.path);
-    let source_capability = source.info().capability();
-    if source_capability.stat_with_if_match
-        && let Some(etag) = task.metadata.etag()
-    {
-        stat = stat.if_match(etag);
-    }
+    // Listing may omit metadata that needs to be preserved on writes.
     let metadata = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(Error::Cancelled),
-        result = stat => result?,
+        result = source.stat(&task.path) => result?,
     };
-    let etag = validate_source(&metadata, task, source_capability.read_with_if_match)?;
-    let mut reader = source
+    let reader = source
         .reader_with(&task.path)
         .chunk(COPY_BUFFER_SIZE)
-        .concurrent(1);
-    if let Some(etag) = etag {
-        reader = reader.if_match(etag);
-    }
-    let reader = reader.await?;
+        .concurrent(1)
+        .await?;
     let mut writer = destination
         .writer_options(
             &task.path,
@@ -63,17 +53,6 @@ pub(crate) async fn copy_prepared(
         .await?;
     if let Err(error) = write_data(&reader, &mut writer, task, cancellation).await {
         return abort(&mut writer, error).await;
-    }
-
-    if !source_capability.read_with_if_match {
-        let unchanged = async {
-            let current = source.stat(&task.path).await?;
-            validate_revision(&metadata, &current, &task.path)
-        }
-        .await;
-        if let Err(error) = unchanged {
-            return abort(&mut writer, error).await;
-        }
     }
 
     // Drain close under the operator's retry/timeout policy before using the writer again.
@@ -98,9 +77,6 @@ async fn write_data(
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             result = reader.read(offset..end) => result?,
         };
-        if buffer.len() as u64 != end - offset {
-            return Err(Error::SourceChanged(task.path.clone()));
-        }
         // Let the bounded retry finish so abort retains the underlying writer state.
         writer.write(buffer).await?;
         offset = end;

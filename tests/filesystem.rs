@@ -1,10 +1,7 @@
 use std::path::Path;
-use std::time::{Duration, SystemTime};
 
 use opendal::{Operator, services::Fs};
-use storage_transfer_lib::{
-    CancellationToken, Error, ObjectTask, TransferConfig, TransferEngine, copy_object,
-};
+use storage_transfer_lib::{CancellationToken, TransferConfig, TransferEngine};
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
@@ -78,37 +75,6 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
             destination.read("file").await.unwrap().to_bytes().as_ref(),
             b"original"
         );
-    }
-}
-
-#[tokio::test]
-async fn detects_local_source_changes_since_listing() {
-    for change_size in [false, true] {
-        let source_dir = tempfile::tempdir().unwrap();
-        let destination_dir = tempfile::tempdir().unwrap();
-        let source = local(source_dir.path());
-        let destination = local(destination_dir.path());
-        source.write("file", "original").await.unwrap();
-        let task = ObjectTask {
-            path: "file".into(),
-            metadata: source.stat("file").await.unwrap(),
-        };
-        if change_size {
-            source.write("file", "different size").await.unwrap();
-        } else {
-            // Deterministic same-size modification without timing assumptions.
-            std::fs::File::options()
-                .write(true)
-                .open(source_dir.path().join("file"))
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10))
-                .unwrap();
-        }
-        assert!(
-            matches!(copy_object(&source, &destination, &task, &TransferConfig::default(), &CancellationToken::new()).await,
-            Err(Error::SourceChanged(path)) if path == "file")
-        );
-        assert!(!destination.exists("file").await.unwrap());
     }
 }
 

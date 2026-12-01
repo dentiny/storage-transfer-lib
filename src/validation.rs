@@ -1,5 +1,5 @@
 use opendal::raw::normalize_path;
-use opendal::{Capability, Metadata, Operator};
+use opendal::{Capability, Operator};
 
 use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS};
 use crate::{Error, ObjectTask, Result, TransferConfig};
@@ -83,38 +83,6 @@ fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
         return Err(Error::Unsupported(format!(
             "object size {size} exceeds the supported maximum {max_size}"
         )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_source<'a>(
-    metadata: &'a Metadata,
-    task: &ObjectTask,
-    conditional: bool,
-) -> Result<Option<&'a str>> {
-    validate_revision(&task.metadata, metadata, &task.path)?;
-    if !conditional {
-        return Ok(None);
-    }
-    metadata
-        .etag()
-        .filter(|etag| !etag.is_empty())
-        .map(Some)
-        .ok_or_else(|| {
-            Error::Unsupported("source must provide an ETag for conditional range reads".into())
-        })
-}
-
-pub(crate) fn validate_revision(expected: &Metadata, actual: &Metadata, path: &str) -> Result<()> {
-    // ETags avoid timestamp precision differences between list and stat.
-    let changed = match expected.etag() {
-        Some(etag) => actual.etag() != Some(etag),
-        None => {
-            expected.last_modified().is_some() && actual.last_modified() != expected.last_modified()
-        }
-    };
-    if !actual.is_file() || actual.content_length() != expected.content_length() || changed {
-        return Err(Error::SourceChanged(path.into()));
     }
     Ok(())
 }

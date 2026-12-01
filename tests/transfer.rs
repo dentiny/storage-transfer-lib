@@ -63,11 +63,8 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
         let error = engine.run(&cancellation).await.unwrap_err();
         match fault {
             Fault::Panic => assert!(matches!(error, Error::Task(error) if error.is_panic())),
-            Fault::Listing => assert!(
+            Fault::Listing | Fault::Copy => assert!(
                 matches!(error, Error::Storage(error) if error.kind() == opendal::ErrorKind::PermissionDenied)
-            ),
-            Fault::Copy => assert!(
-                matches!(error, Error::Storage(error) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
             ),
             _ => unreachable!(),
         }
@@ -139,7 +136,6 @@ async fn reports_completed_and_incomplete_objects() {
     for (fault, expected) in [
         (Fault::None, "copied"),
         (Fault::UnavailableDestination, "failed"),
-        (Fault::SourceChanged, "failed"),
         (Fault::TimeoutRead, "failed"),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -159,9 +155,7 @@ async fn reports_completed_and_incomplete_objects() {
                 assert!(matches!(result, Err(Error::Storage(_))));
                 bucket.assert_failures(3, 0, 0);
             }
-            _ => assert!(
-                matches!(result, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
-            ),
+            _ => unreachable!(),
         }
         let report = std::fs::read_to_string(&path).unwrap();
         let records: Vec<serde_json::Value> = report
@@ -296,34 +290,4 @@ async fn copies_between_s3_and_local_folders_using_the_same_engine() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn local_source_mutation_during_streaming_aborts_s3_upload() {
-    use opendal::{Operator, services::Fs};
-    use storage_transfer_lib::{TransferConfig, TransferEngine};
-
-    let size = 2 * BUFFER_SIZE + 13;
-    let directory = tempfile::tempdir().unwrap();
-    let source = Operator::new(Fs::default().root(directory.path().to_str().unwrap())).unwrap();
-    source
-        .write(
-            "objects/0",
-            (0..size)
-                .map(|offset| (offset % 251) as u8)
-                .collect::<Vec<_>>(),
-        )
-        .await
-        .unwrap();
-    let bucket = TestBucket::new(&[size], Fault::None)
-        .without_metadata()
-        .with_source_mutation(directory.path().join("objects/0"));
-    let (_, destination) = bucket.operators();
-    let mut engine = TransferEngine::new(source, destination, TransferConfig::default()).unwrap();
-    assert!(matches!(
-        engine.run(&CancellationToken::new()).await,
-        Err(Error::SourceChanged(_))
-    ));
-    bucket.assert_failures(0, 0, 1);
-    bucket.assert_stopped();
 }

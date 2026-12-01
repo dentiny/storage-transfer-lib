@@ -6,7 +6,7 @@ use opendal::Metadata;
 pub struct ObjectTask {
     // Object key relative to the source operator's directory root.
     pub path: String,
-    // Metadata returned by listing, such as size and ETag.
+    // Metadata returned by listing, including the file size.
     pub metadata: Metadata,
 }
 
