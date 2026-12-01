@@ -88,28 +88,29 @@ fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
-    validate_limit("read_concurrency", config.read_concurrency)?;
+    validate_limit("read.concurrency", config.read.concurrency)?;
     if config
-        .read_concurrency
-        .checked_add(config.read_prefetch)
+        .read
+        .concurrency
+        .checked_add(config.read.prefetch)
         .and_then(|chunks| chunks.checked_mul(COPY_BUFFER_SIZE))
         .is_none()
     {
-        return Err(Error::InvalidConfig("read_prefetch"));
+        return Err(Error::InvalidConfig("read.prefetch"));
     }
     for (field, duration) in [
-        ("operation_timeout", config.operation_timeout),
-        ("io_timeout", config.io_timeout),
-        ("retry_delay", config.retry_delay),
-        ("max_retry_delay", config.max_retry_delay),
+        ("timeout.operation", config.timeout.operation),
+        ("timeout.io", config.timeout.io),
+        ("retry.delay", config.retry.delay),
+        ("retry.max_delay", config.retry.max_delay),
     ] {
         if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
             return Err(Error::InvalidConfig(field));
         }
     }
-    if config.max_retry_delay < config.retry_delay {
+    if config.retry.max_delay < config.retry.delay {
         return Err(Error::InvalidConfig(
-            "max_retry_delay must be >= retry_delay",
+            "retry.max_delay must be >= retry.delay",
         ));
     }
     Ok(())

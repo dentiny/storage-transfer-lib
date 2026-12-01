@@ -47,7 +47,7 @@ The following `src/main.rs` copies all file objects to the same keys in the dest
 use std::{env, error::Error, path::Path, time::Duration};
 
 use opendal::{services::S3, Operator};
-use storage_transfer_lib::{TransferConfig, TransferEngine, TransferLimits};
+use storage_transfer_lib::{RetryConfig, TimeoutConfig, TransferConfig, TransferEngine, TransferLimits};
 
 fn bucket(name: &str) -> Result<Operator, Box<dyn Error>> {
     Ok(Operator::new(
@@ -70,9 +70,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let destination = bucket(&env::var("DESTINATION_BUCKET")?)?;
     let config = TransferConfig {
         limits: TransferLimits::new(1024, 32)?,
-        max_retries: 3,
-        operation_timeout: Duration::from_secs(30),
-        io_timeout: Duration::from_secs(30),
+        retry: RetryConfig {
+            max_retries: 3,
+            ..RetryConfig::default()
+        },
+        timeout: TimeoutConfig {
+            operation: Duration::from_secs(30),
+            io: Duration::from_secs(30),
+        },
         ..TransferConfig::default()
     };
     let mut engine = TransferEngine::new(source, destination, config)?;
@@ -120,44 +125,48 @@ outside the source tree.
 
 ## Configuration
 
-Create a configuration with `TransferConfig::default()` and override the fields you need:
+`TransferConfig` groups `timeout: TimeoutConfig`, `retry: RetryConfig`, and
+`read: ReadConfig`, alongside `limits: TransferLimits`. Each group implements
+`Default`; override only the groups and fields you need:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
 | `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
-| `read_concurrency` | 1 | Maximum simultaneous 8 MiB chunk reads per object |
-| `read_prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
-| `operation_timeout` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
-| `io_timeout` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
-| `max_retries` | 2 | Additional attempts after the first attempt; `0` disables retries |
-| `retry_delay` | 100 milliseconds | Initial exponential retry delay |
-| `max_retry_delay` | 1 second | Maximum retry delay |
+| `read.concurrency` | 1 | Maximum simultaneous 8 MiB chunk reads per object |
+| `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
+| `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
+| `timeout.io` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
+| `retry.max_retries` | 2 | Additional attempts after the first attempt; `0` disables retries |
+| `retry.delay` | 100 milliseconds | Initial exponential retry delay |
+| `retry.max_delay` | 1 second | Maximum retry delay |
 
-Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `max_retry_delay` must be at least `retry_delay`.
+Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
 For large files, enable concurrent reads and read-ahead through `TransferConfig`:
 
 ```rust
-use storage_transfer_lib::TransferConfig;
+use storage_transfer_lib::{ReadConfig, TransferConfig};
 
 let config = TransferConfig {
-    read_concurrency: 4,
-    read_prefetch: 2,
+    read: ReadConfig {
+        concurrency: 4,
+        prefetch: 2,
+    },
     ..TransferConfig::default()
 };
 ```
 
 The reader uses one ordered stream across the object, so pending chunk reads can
-continue while the destination writes earlier chunks. `read_concurrency` must be
-positive; `read_prefetch` may be zero. Extra prefetch buffering is useful with
-concurrent reads (`read_concurrency > 1`). Source reads and destination writes
+continue while the destination writes earlier chunks. `read.concurrency` must be
+positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
+concurrent reads (`read.concurrency > 1`). Source reads and destination writes
 still share `limits.max_ongoing_http_requests()`; per-object read concurrency
 cannot bypass that limit. Writes remain sequential. Memory use grows with the
 number of active objects, the 8 MiB chunk size, and
-`read_concurrency + read_prefetch`, plus buffers held by the copy and writer.
+`read.concurrency + read.prefetch`, plus buffers held by the copy and writer.
 
 ## Progress and reports
 

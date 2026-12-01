@@ -68,31 +68,59 @@ impl Default for TransferLimits {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TransferConfig {
-    pub limits: TransferLimits,
-    /// Maximum concurrent chunk reads per object. Each chunk is 8 MiB.
-    pub read_concurrency: usize,
-    /// Extra completed chunks that OpenDAL may buffer while reading ahead.
-    pub read_prefetch: usize,
-    pub operation_timeout: Duration,
-    pub io_timeout: Duration,
-    // Additional attempts after the initial attempt; zero disables retries.
-    pub max_retries: usize,
-    pub retry_delay: Duration,
-    pub max_retry_delay: Duration,
+pub struct TimeoutConfig {
+    pub operation: Duration,
+    pub io: Duration,
 }
 
-impl Default for TransferConfig {
+impl Default for TimeoutConfig {
     fn default() -> Self {
         Self {
-            limits: TransferLimits::default(),
-            read_concurrency: 1,
-            read_prefetch: 0,
-            operation_timeout: DEFAULT_OPERATION_TIMEOUT,
-            io_timeout: DEFAULT_OPERATION_TIMEOUT,
-            max_retries: DEFAULT_MAX_RETRIES,
-            retry_delay: DEFAULT_RETRY_DELAY,
-            max_retry_delay: DEFAULT_MAX_RETRY_DELAY,
+            operation: DEFAULT_OPERATION_TIMEOUT,
+            io: DEFAULT_OPERATION_TIMEOUT,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetryConfig {
+    /// Additional attempts after the initial attempt; zero disables retries.
+    pub max_retries: usize,
+    pub delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_MAX_RETRIES,
+            delay: DEFAULT_RETRY_DELAY,
+            max_delay: DEFAULT_MAX_RETRY_DELAY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadConfig {
+    /// Maximum concurrent chunk reads per object. Each chunk is 8 MiB.
+    pub concurrency: usize,
+    /// Extra completed chunks that OpenDAL may buffer while reading ahead.
+    pub prefetch: usize,
+}
+
+impl Default for ReadConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 1,
+            prefetch: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransferConfig {
+    pub limits: TransferLimits,
+    pub timeout: TimeoutConfig,
+    pub retry: RetryConfig,
+    pub read: ReadConfig,
 }

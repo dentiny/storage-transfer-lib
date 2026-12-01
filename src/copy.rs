@@ -5,7 +5,7 @@ use opendal::{Capability, Metadata, Operator, Reader, Writer};
 use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
-use crate::{Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig};
+use crate::{Error, HttpConcurrencyLimitLayer, ObjectTask, ReadConfig, Result, TransferConfig};
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
 pub async fn copy_object(
@@ -20,7 +20,7 @@ pub async fn copy_object(
         &with_policies(source.clone().layer(layer.clone()), config),
         &with_policies(destination.clone().layer(layer), config),
         task,
-        config,
+        config.read,
     )
     .await
 }
@@ -29,7 +29,7 @@ pub(crate) async fn copy_prepared(
     source: &Operator,
     destination: &Operator,
     task: &ObjectTask,
-    config: &TransferConfig,
+    read: ReadConfig,
 ) -> Result<()> {
     validate_copy(source, destination, task)?;
     // Listing may omit metadata that needs to be preserved on writes.
@@ -39,8 +39,8 @@ pub(crate) async fn copy_prepared(
             &task.path,
             ReaderOptions {
                 chunk: Some(COPY_BUFFER_SIZE),
-                concurrent: config.read_concurrency,
-                prefetch: config.read_prefetch,
+                concurrent: read.concurrency,
+                prefetch: read.prefetch,
                 ..Default::default()
             },
         )

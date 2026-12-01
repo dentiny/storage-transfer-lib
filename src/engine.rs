@@ -65,7 +65,7 @@ impl TransferEngine {
             source: self.source.clone(),
             destination: self.destination.clone(),
             queue: queue.clone(),
-            config: self.config,
+            read: self.config.read,
             progress: self.progress.clone(),
             report,
         };

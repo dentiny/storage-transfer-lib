@@ -7,13 +7,13 @@ pub(crate) fn with_policies(operator: Operator, config: &TransferConfig) -> Oper
     operator
         .layer(
             TimeoutLayer::new()
-                .with_timeout(config.operation_timeout)
-                .with_io_timeout(config.io_timeout),
+                .with_timeout(config.timeout.operation)
+                .with_io_timeout(config.timeout.io),
         )
         .layer(
             RetryLayer::new()
-                .with_max_times(config.max_retries)
-                .with_min_delay(config.retry_delay)
-                .with_max_delay(config.max_retry_delay),
+                .with_max_times(config.retry.max_retries)
+                .with_min_delay(config.retry.delay)
+                .with_max_delay(config.retry.max_delay),
         )
 }

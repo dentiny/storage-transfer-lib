@@ -2,14 +2,16 @@
 mod common;
 
 use common::{BUFFER_SIZE, Fault, TestBucket};
-use storage_transfer_lib::{Error, TransferConfig, TransferLimits, TransferProgress};
+use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress};
 
 #[tokio::test]
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
     let config = TransferConfig {
         limits: TransferLimits::new(1, 3).unwrap(),
-        read_concurrency: 2,
-        read_prefetch: 2,
+        read: ReadConfig {
+            concurrency: 2,
+            prefetch: 2,
+        },
         ..TransferConfig::default()
     };
     let bucket = TestBucket::new(&[10 * BUFFER_SIZE + 13], Fault::SlowWrite);
@@ -25,7 +27,7 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
-        bucket.assert_bounded_read_ahead(config.read_concurrency + config.read_prefetch + 2);
+        bucket.assert_bounded_read_ahead(config.read.concurrency + config.read.prefetch + 2);
         bucket.resume_write.notify_one();
         run.await.unwrap();
     })
@@ -36,12 +38,14 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
 
 #[tokio::test]
 async fn concurrent_reads_preserve_order_and_share_the_http_limit() {
-    for (read_concurrency, read_prefetch) in [(4, 0), (2, 3)] {
+    for (concurrency, prefetch) in [(4, 0), (2, 3)] {
         let bucket = TestBucket::new(&[4 * BUFFER_SIZE + 13], Fault::ConcurrentRead);
         let mut engine = bucket.engine_with_config(TransferConfig {
             limits: TransferLimits::new(1, 2).unwrap(),
-            read_concurrency,
-            read_prefetch,
+            read: ReadConfig {
+                concurrency,
+                prefetch,
+            },
             ..TransferConfig::default()
         });
         let summary = tokio::time::timeout(std::time::Duration::from_secs(10), engine.run())
@@ -63,8 +67,10 @@ async fn read_ahead_with_one_http_permit_does_not_deadlock() {
             0,
             TransferConfig {
                 limits: TransferLimits::new(1, 1).unwrap(),
-                read_concurrency: 4,
-                read_prefetch: 2,
+                read: ReadConfig {
+                    concurrency: 4,
+                    prefetch: 2,
+                },
                 ..TransferConfig::default()
             },
         ),
@@ -83,13 +89,16 @@ async fn rejects_invalid_read_options() {
             .copy_with_config(
                 0,
                 TransferConfig {
-                    read_concurrency: 0,
+                    read: ReadConfig {
+                        concurrency: 0,
+                        ..ReadConfig::default()
+                    },
                     ..TransferConfig::default()
                 }
             )
             .await,
         Err(Error::InvalidLimit {
-            field: "read_concurrency",
+            field: "read.concurrency",
             ..
         })
     ));
@@ -98,13 +107,15 @@ async fn rejects_invalid_read_options() {
             .copy_with_config(
                 0,
                 TransferConfig {
-                    read_concurrency: 2,
-                    read_prefetch: usize::MAX,
+                    read: ReadConfig {
+                        concurrency: 2,
+                        prefetch: usize::MAX
+                    },
                     ..TransferConfig::default()
                 }
             )
             .await,
-        Err(Error::InvalidConfig("read_prefetch"))
+        Err(Error::InvalidConfig("read.prefetch"))
     ));
 }
 
