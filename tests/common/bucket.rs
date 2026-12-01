@@ -67,7 +67,6 @@ pub struct TestBucket {
     pub read_started: Arc<Notify>,
     source_prefix: String,
     destination_prefix: String,
-    metadata: bool,
 }
 
 impl TestBucket {
@@ -93,7 +92,6 @@ impl TestBucket {
             read_started: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
-            metadata: true,
         }
     }
 
@@ -104,11 +102,6 @@ impl TestBucket {
         self.destination_prefix = opendal::raw::normalize_root(destination)
             .trim_start_matches('/')
             .to_owned();
-        self
-    }
-
-    pub fn without_metadata(mut self) -> Self {
-        self.metadata = false;
         self
     }
 
@@ -275,10 +268,8 @@ impl TestBucket {
         response
             .headers_mut()
             .insert("content-length", self.sizes[index].into());
-        if self.metadata {
-            for (name, value) in METADATA {
-                response.headers_mut().insert(name, value.parse().unwrap());
-            }
+        for (name, value) in METADATA {
+            response.headers_mut().insert(name, value.parse().unwrap());
         }
         response
     }
@@ -383,11 +374,7 @@ impl TestBucket {
 
     fn check_metadata(&self, request: &Request<Buffer>) {
         for (name, value) in METADATA {
-            if self.metadata {
-                assert_eq!(request.headers()[name], value);
-            } else {
-                assert!(request.headers().get(name).is_none());
-            }
+            assert_eq!(request.headers()[name], value);
         }
     }
 

@@ -13,7 +13,7 @@ categories = ["filesystem", "asynchronous"]
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http = "1.5.0"
-opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "http-transport-reqwest-rustls", "services-s3", "layers-retry", "layers-timeout"] }
+opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "http-transport-reqwest", "services-s3", "layers-retry", "layers-timeout"] }
 tokio = { version = "1.53.3", features = ["sync", "macros", "rt", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 
@@ -21,11 +21,15 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 opendal = { version = "0.59.5", default-features = false, features = ["services-fs"] }
+s3s = "0.17.0"
+s3s-fs = "0.17.0"
 tempfile = "3.27.0"
 form_urlencoded = "1.2.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
-tokio = { version = "1.53.3", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1.53.3", features = ["macros", "rt", "test-util", "net"] }
 
 [lints.rust]
 unsafe_code = "forbid"

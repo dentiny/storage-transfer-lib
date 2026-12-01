@@ -17,9 +17,12 @@ Requires Rust 1.91 or newer and a Tokio runtime. Add these dependencies to your 
 ```toml
 [dependencies]
 storage-transfer-lib = "0.1.1"
-opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "http-transport-reqwest-rustls", "executors-tokio"] }
+opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "http-transport-reqwest", "executors-tokio"] }
 tokio = { version = "1.53.3", features = ["macros", "rt", "signal"] }
 ```
+
+Call `opendal::install_default()` before constructing S3 operators to install the
+default HTTP transport.
 
 ## Copy a bucket on OCI
 
@@ -62,6 +65,7 @@ fn bucket(name: &str) -> Result<Operator, Box<dyn Error>> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    opendal::install_default();
     let source = bucket(&env::var("SOURCE_BUCKET")?)?;
     let destination = bucket(&env::var("DESTINATION_BUCKET")?)?;
     let config = TransferConfig {
@@ -177,3 +181,13 @@ bucket identity from operator names or compare directory overlap. Create-only
 writes and cancellation also apply to scoped transfers. Report `path` stays relative to the configured source root;
 new `source_path` and `destination_path` fields contain complete bucket-relative
 keys for auditing.
+
+## Tests
+
+Run `cargo test` with Rust 1.96 or newer (required by the `s3s` test dependencies).
+The library itself requires Rust 1.91.
+
+`tests/s3s.rs` starts an authenticated S3 server in the test process on an ephemeral
+loopback port, then closes it after testing local → S3 → S3 → local transfers.
+It uses temporary storage and needs no Docker, external service or credentials.
+Run it alone with `cargo test --test s3s`.
