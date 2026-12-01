@@ -2,13 +2,14 @@
 
 ## Unreleased
 
+## 0.2.0
+
 - Make S3 and reqwest support a default-enabled `s3` feature that local-only applications can disable.
 - Report logical `read_bytes` incrementally during copying and retain them in final reports on failure.
 - Configure the shared read/write chunk size with `TransferConfig::chunk_size` (8 MiB by default).
 - Remove transfer cancellation tokens, `Error::Cancelled`, and the `cancelled` report status. Call `run()` or `run_with_report(path)` without a token; `copy_object` also no longer takes a token.
 - Stop listing and discard queued work after an error, then wait for active copies to finish and preserve the first error.
 - Group settings under `TransferConfig::{timeout, retry, read}` using `TimeoutConfig`, `RetryConfig` and `ReadConfig`; stream ordered chunks to enable bounded read-ahead while writing.
-
 - Require immutable source files throughout listing and copying; remove conditional source reads, change detection and `Error::SourceChanged`.
 - Count copies as complete when the destination writer closes successfully; remove destination read-back verification, `Error::VerificationFailed`, and destination read/stat permission requirements.
 - Support folder transfers using OpenDAL operators, including local directories and S3, through the existing engine, progress and report APIs.
