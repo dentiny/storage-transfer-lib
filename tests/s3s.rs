@@ -33,6 +33,7 @@ fn local(path: &Path) -> Operator {
 
 async fn transfer(source: Operator, destination: Operator) {
     let config = TransferConfig {
+        chunk_size: 5 * 1024 * 1024,
         read: ReadConfig {
             concurrency: 4,
             prefetch: 2,

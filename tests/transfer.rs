@@ -8,13 +8,15 @@ use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, Tr
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
     let config = TransferConfig {
         limits: TransferLimits::new(1, 3).unwrap(),
+        chunk_size: 5 * 1024 * 1024,
         read: ReadConfig {
             concurrency: 2,
             prefetch: 2,
         },
         ..TransferConfig::default()
     };
-    let bucket = TestBucket::new(&[10 * BUFFER_SIZE + 13], Fault::SlowWrite);
+    let bucket = TestBucket::new(&[10 * BUFFER_SIZE + 13], Fault::SlowWrite)
+        .with_chunk_size(config.chunk_size);
     let mut engine = bucket.engine_with_config(config);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let run = engine.run();
@@ -121,17 +123,19 @@ async fn rejects_invalid_read_options() {
 
 #[tokio::test]
 async fn copies_objects_in_bounded_ranges_with_one_http_permit() {
-    for size in [
-        0,
-        17,
-        BUFFER_SIZE,
-        BUFFER_SIZE + 13,
-        3 * BUFFER_SIZE + 7,
-        16 * BUFFER_SIZE + 31,
-    ] {
-        let bucket = TestBucket::new(&[size], Fault::None);
-        bucket.copy(0).await.unwrap();
-        bucket.assert_completed(1);
+    for chunk_size in [5 * 1024 * 1024, BUFFER_SIZE] {
+        for size in [
+            0,
+            17,
+            chunk_size,
+            chunk_size + 13,
+            3 * chunk_size + 7,
+            16 * chunk_size + 31,
+        ] {
+            let bucket = TestBucket::new(&[size], Fault::None).with_chunk_size(chunk_size);
+            bucket.copy(0).await.unwrap();
+            bucket.assert_completed(1);
+        }
     }
 }
 
@@ -312,4 +316,62 @@ async fn prefixed_collisions_leave_destination_unchanged() {
         .with_prefixes("raw/", "brightdata/");
     assert!(bucket.copy(0).await.is_err());
     bucket.assert_destination_unchanged();
+}
+
+#[tokio::test]
+async fn rejects_invalid_chunk_sizes_and_excess_parts_before_io() {
+    use opendal::MetadataBuilder;
+    use storage_transfer_lib::{ObjectTask, TransferEngine, copy_object};
+
+    let (source, destination) = TestBucket::new(&[1], Fault::Panic).operators();
+    let mut task = ObjectTask {
+        path: "objects/0".into(),
+        metadata: MetadataBuilder::file(1).build(),
+    };
+    let too_large = destination
+        .info()
+        .capability()
+        .write_multi_max_size
+        .unwrap()
+        .checked_add(1);
+    for chunk_size in [Some(0), Some(1), too_large].into_iter().flatten() {
+        let config = TransferConfig {
+            chunk_size,
+            ..TransferConfig::default()
+        };
+        let construction = TransferEngine::new(source.clone(), destination.clone(), config)
+            .err()
+            .unwrap();
+        let copy = copy_object(&source, &destination, &task, &config)
+            .await
+            .unwrap_err();
+        for error in [construction, copy] {
+            if chunk_size == 0 {
+                assert!(matches!(error, Error::InvalidConfig("chunk_size")));
+            } else {
+                assert!(matches!(error, Error::Unsupported(_)));
+            }
+        }
+    }
+    let overflow = TransferConfig {
+        chunk_size: usize::MAX / 2 + 1,
+        read: ReadConfig {
+            concurrency: 2,
+            prefetch: 0,
+        },
+        ..TransferConfig::default()
+    };
+    assert!(matches!(
+        copy_object(&source, &destination, &task, &overflow).await,
+        Err(Error::InvalidConfig("read.prefetch"))
+    ));
+    let config = TransferConfig {
+        chunk_size: 5 * 1024 * 1024,
+        ..TransferConfig::default()
+    };
+    task.metadata = MetadataBuilder::file(config.chunk_size as u64 * 10_000 + 1).build();
+    assert!(matches!(
+        copy_object(&source, &destination, &task, &config).await,
+        Err(Error::Unsupported(_))
+    ));
 }

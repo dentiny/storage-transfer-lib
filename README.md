@@ -126,14 +126,15 @@ outside the source tree.
 ## Configuration
 
 `TransferConfig` groups `timeout: TimeoutConfig`, `retry: RetryConfig`, and
-`read: ReadConfig`, alongside `limits: TransferLimits`. Each group implements
-`Default`; override only the groups and fields you need:
+`read: ReadConfig`, alongside `limits: TransferLimits` and a shared `chunk_size`.
+Each group implements `Default`; override only the groups and fields you need:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
 | `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
-| `read.concurrency` | 1 | Maximum simultaneous 8 MiB chunk reads per object |
+| `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
+| `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
 | `timeout.io` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
@@ -143,6 +144,10 @@ outside the source tree.
 
 Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
 
+Set `chunk_size` in bytes. It must be positive and within the destination’s
+streaming write limits (5 MiB to 5 GiB for S3). S3 objects must fit within 10,000
+chunks.
+
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
 For large files, enable concurrent reads and read-ahead through `TransferConfig`:
@@ -151,6 +156,7 @@ For large files, enable concurrent reads and read-ahead through `TransferConfig`
 use storage_transfer_lib::{ReadConfig, TransferConfig};
 
 let config = TransferConfig {
+    chunk_size: 16 * 1024 * 1024,
     read: ReadConfig {
         concurrency: 4,
         prefetch: 2,
@@ -165,7 +171,7 @@ positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
 concurrent reads (`read.concurrency > 1`). Source reads and destination writes
 still share `limits.max_ongoing_http_requests()`; per-object read concurrency
 cannot bypass that limit. Writes remain sequential. Memory use grows with the
-number of active objects, the 8 MiB chunk size, and
+number of active objects, `chunk_size`, and
 `read.concurrency + read.prefetch`, plus buffers held by the copy and writer.
 
 ## Progress and reports

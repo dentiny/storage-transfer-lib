@@ -24,7 +24,7 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         let limits = config.limits;
-        validate_transfer(&source, &destination)?;
+        validate_transfer(&source, &destination, config.chunk_size)?;
         let layer = HttpConcurrencyLimitLayer::new(limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
         Ok(Self {
@@ -66,6 +66,7 @@ impl TransferEngine {
             destination: self.destination.clone(),
             queue: queue.clone(),
             read: self.config.read,
+            chunk_size: self.config.chunk_size,
             progress: self.progress.clone(),
             report,
         };

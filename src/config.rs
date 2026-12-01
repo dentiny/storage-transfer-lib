@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 const MAX_LIST_PAGE_SIZE: usize = 1000;
 const MAX_COPY_WORKERS: usize = 32;
-pub(crate) const COPY_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_COPY_PARTS: u64 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,7 +102,7 @@ impl Default for RetryConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadConfig {
-    /// Maximum concurrent chunk reads per object. Each chunk is 8 MiB.
+    /// Maximum concurrent chunk reads per object.
     pub concurrency: usize,
     /// Extra completed chunks that OpenDAL may buffer while reading ahead.
     pub prefetch: usize,
@@ -117,10 +117,24 @@ impl Default for ReadConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferConfig {
     pub limits: TransferLimits,
+    /// Read and write chunk size in bytes (8 MiB by default).
+    pub chunk_size: usize,
     pub timeout: TimeoutConfig,
     pub retry: RetryConfig,
     pub read: ReadConfig,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            limits: TransferLimits::default(),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            timeout: TimeoutConfig::default(),
+            retry: RetryConfig::default(),
+            read: ReadConfig::default(),
+        }
+    }
 }

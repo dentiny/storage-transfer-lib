@@ -2,7 +2,6 @@ use futures_util::TryStreamExt;
 use opendal::options::{ReaderOptions, WriteOptions};
 use opendal::{Capability, Metadata, Operator, Reader, Writer};
 
-use crate::config::COPY_BUFFER_SIZE;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
 use crate::{Error, HttpConcurrencyLimitLayer, ObjectTask, ReadConfig, Result, TransferConfig};
@@ -21,6 +20,7 @@ pub async fn copy_object(
         &with_policies(destination.clone().layer(layer), config),
         task,
         config.read,
+        config.chunk_size,
     )
     .await
 }
@@ -30,15 +30,16 @@ pub(crate) async fn copy_prepared(
     destination: &Operator,
     task: &ObjectTask,
     read: ReadConfig,
+    chunk_size: usize,
 ) -> Result<()> {
-    validate_copy(source, destination, task)?;
+    validate_copy(source, destination, task, chunk_size)?;
     // Listing may omit metadata that needs to be preserved on writes.
     let metadata = source.stat(&task.path).await?;
     let reader = source
         .reader_options(
             &task.path,
             ReaderOptions {
-                chunk: Some(COPY_BUFFER_SIZE),
+                chunk: Some(chunk_size),
                 concurrent: read.concurrency,
                 prefetch: read.prefetch,
                 ..Default::default()
@@ -48,7 +49,7 @@ pub(crate) async fn copy_prepared(
     let mut writer = destination
         .writer_options(
             &task.path,
-            write_options(&metadata, destination.info().capability()),
+            write_options(&metadata, destination.info().capability(), chunk_size),
         )
         .await?;
     if let Err(error) = write_data(reader, &mut writer, task).await {
@@ -82,10 +83,10 @@ async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     Err(original)
 }
 
-fn write_options(metadata: &Metadata, capability: Capability) -> WriteOptions {
+fn write_options(metadata: &Metadata, capability: Capability, chunk_size: usize) -> WriteOptions {
     WriteOptions {
         if_not_exists: true,
-        chunk: Some(COPY_BUFFER_SIZE),
+        chunk: Some(chunk_size),
         concurrent: 1,
         content_type: metadata
             .content_type()

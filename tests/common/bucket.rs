@@ -66,6 +66,7 @@ pub struct TestBucket {
     state: Arc<Mutex<State>>,
     sizes: Arc<[usize]>,
     fault: Fault,
+    chunk_size: usize,
     later_read: Arc<Notify>,
     pub write_started: Arc<Notify>,
     pub resume_write: Arc<Notify>,
@@ -95,12 +96,18 @@ impl TestBucket {
             })),
             sizes: sizes.into(),
             fault,
+            chunk_size: BUFFER_SIZE,
             later_read: Arc::new(Notify::new()),
             write_started: Arc::new(Notify::new()),
             resume_write: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
         }
+    }
+
+    pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = chunk_size;
+        self
     }
 
     pub fn with_prefixes(mut self, source: &str, destination: &str) -> Self {
@@ -140,6 +147,7 @@ impl TestBucket {
     pub fn engine(&self, limits: TransferLimits) -> TransferEngine {
         self.engine_with_config(TransferConfig {
             limits,
+            chunk_size: self.chunk_size,
             ..TransferConfig::default()
         })
     }
@@ -155,6 +163,7 @@ impl TestBucket {
             index,
             TransferConfig {
                 limits: TransferLimits::new(1, 1).unwrap(),
+                chunk_size: self.chunk_size,
                 ..TransferConfig::default()
             },
         )
@@ -175,11 +184,11 @@ impl TestBucket {
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
             assert!(object.completed);
             assert_eq!(object.written, size);
-            assert_eq!(object.reads, size.div_ceil(BUFFER_SIZE));
+            assert_eq!(object.reads, size.div_ceil(self.chunk_size));
             assert_eq!(
                 object.parts,
-                if size > BUFFER_SIZE {
-                    size.div_ceil(BUFFER_SIZE)
+                if size > self.chunk_size {
+                    size.div_ceil(self.chunk_size)
                 } else {
                     0
                 }
@@ -201,7 +210,7 @@ impl TestBucket {
                 Some(b"original destination data".as_slice())
             );
             assert!(!object.completed);
-            assert_eq!(object.aborted, size > BUFFER_SIZE);
+            assert_eq!(object.aborted, size > self.chunk_size);
         }
         assert_eq!(state.ongoing, 0);
     }
@@ -231,7 +240,7 @@ impl TestBucket {
             reads <= max_chunks,
             "read-ahead exceeded its buffer bound: {reads}"
         );
-        assert!(reads < self.sizes[0].div_ceil(BUFFER_SIZE));
+        assert!(reads < self.sizes[0].div_ceil(self.chunk_size));
     }
 
     pub fn assert_failures(&self, reads: usize, writes: usize, aborts: usize) {
@@ -321,7 +330,7 @@ impl TestBucket {
             .unwrap();
         assert!(!range.is_suffix());
         let size = range.size().expect("expected a bounded range");
-        assert!(size > 0 && size <= BUFFER_SIZE as u64);
+        assert!(size > 0 && size <= self.chunk_size as u64);
         assert!(range.offset() + size <= self.sizes[index] as u64);
         if matches!(self.fault, Fault::ConcurrentRead) {
             // Force a later range to finish first; serial reads would time out.
@@ -372,7 +381,7 @@ impl TestBucket {
             }
             object.completed = true;
         }
-        assert!(request.body().len() <= BUFFER_SIZE);
+        assert!(request.body().len() <= self.chunk_size);
         for (offset, byte) in request.body().to_bytes().iter().enumerate() {
             assert_eq!(*byte, ((index + object.written + offset) % 251) as u8);
         }
@@ -396,7 +405,7 @@ impl TestBucket {
             return response;
         }
         assert_eq!(object.written, self.sizes[index]);
-        assert_eq!(object.parts, self.sizes[index].div_ceil(BUFFER_SIZE));
+        assert_eq!(object.parts, self.sizes[index].div_ceil(self.chunk_size));
         assert!(!object.completed);
         object.completed = true;
         Self::response(

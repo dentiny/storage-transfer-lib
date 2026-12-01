@@ -1,21 +1,26 @@
 use opendal::raw::normalize_path;
 use opendal::{Capability, Operator};
 
-use crate::config::{COPY_BUFFER_SIZE, MAX_COPY_PARTS, validate_limit};
+use crate::config::{MAX_COPY_PARTS, validate_limit};
 use crate::{Error, ObjectTask, Result, TransferConfig};
 
 pub(crate) fn validate_copy(
     source: &Operator,
     destination: &Operator,
     task: &ObjectTask,
+    chunk_size: usize,
 ) -> Result<()> {
     validate_object(task)?;
-    validate_operators(source, destination)?;
-    validate_object_size(task.metadata.content_length(), destination)
+    validate_operators(source, destination, chunk_size)?;
+    validate_object_size(task.metadata.content_length(), destination, chunk_size)
 }
 
-pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Result<()> {
-    validate_operators(source, destination)?;
+pub(crate) fn validate_transfer(
+    source: &Operator,
+    destination: &Operator,
+    chunk_size: usize,
+) -> Result<()> {
+    validate_operators(source, destination, chunk_size)?;
     if !source.info().capability().list {
         return Err(Error::Unsupported(
             "source must support recursive listing".into(),
@@ -24,7 +29,7 @@ pub(crate) fn validate_transfer(source: &Operator, destination: &Operator) -> Re
     Ok(())
 }
 
-fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
+fn validate_operators(source: &Operator, destination: &Operator, chunk_size: usize) -> Result<()> {
     let read = source.info().capability();
     let write = destination.info().capability();
     if !read.read || !read.stat || !write.write || !write.write_with_if_not_exists {
@@ -32,7 +37,7 @@ fn validate_operators(source: &Operator, destination: &Operator) -> Result<()> {
             "source must support stat/read and destination must support create-only writes".into(),
         ));
     }
-    validate_writer(write)
+    validate_writer(write, chunk_size)
 }
 
 fn validate_object(task: &ObjectTask) -> Result<()> {
@@ -47,29 +52,29 @@ fn validate_object(task: &ObjectTask) -> Result<()> {
     Ok(())
 }
 
-fn validate_writer(write: Capability) -> Result<()> {
+fn validate_writer(write: Capability, chunk_size: usize) -> Result<()> {
     if !write.write_can_multi
         || !write.write_can_empty
         || write
             .write_multi_min_size
-            .is_some_and(|min| COPY_BUFFER_SIZE < min)
+            .is_some_and(|min| chunk_size < min)
         || write
             .write_multi_max_size
-            .is_some_and(|max| COPY_BUFFER_SIZE > max)
+            .is_some_and(|max| chunk_size > max)
     {
         return Err(Error::Unsupported(
-            "destination cannot stream with the configured buffer size".into(),
+            "destination cannot stream with the configured chunk size".into(),
         ));
     }
     Ok(())
 }
 
-fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
+fn validate_object_size(size: u64, destination: &Operator, chunk_size: usize) -> Result<()> {
     let write = destination.info().capability();
     // OpenDAL's capability does not expose a multipart count limit. Retain the
     // existing S3 preflight bound instead of failing after 10,000 uploads.
     let part_limit = if destination.info().scheme() == "s3" {
-        COPY_BUFFER_SIZE as u64 * MAX_COPY_PARTS
+        (chunk_size as u64).saturating_mul(MAX_COPY_PARTS)
     } else {
         u64::MAX
     };
@@ -88,12 +93,15 @@ fn validate_object_size(size: u64, destination: &Operator) -> Result<()> {
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
+    if config.chunk_size == 0 {
+        return Err(Error::InvalidConfig("chunk_size"));
+    }
     validate_limit("read.concurrency", config.read.concurrency)?;
     if config
         .read
         .concurrency
         .checked_add(config.read.prefetch)
-        .and_then(|chunks| chunks.checked_mul(COPY_BUFFER_SIZE))
+        .and_then(|chunks| chunks.checked_mul(config.chunk_size))
         .is_none()
     {
         return Err(Error::InvalidConfig("read.prefetch"));

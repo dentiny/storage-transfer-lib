@@ -14,6 +14,7 @@ pub(crate) struct CopyWorker {
     pub destination: Operator,
     pub queue: Arc<Mutex<mpsc::Receiver<ObjectTask>>>,
     pub read: ReadConfig,
+    pub chunk_size: usize,
     pub progress: watch::Sender<TransferProgress>,
     pub report: Option<Report>,
 }
@@ -25,7 +26,14 @@ impl CopyWorker {
             let Some(task) = task else {
                 return Ok(());
             };
-            let result = copy_prepared(&self.source, &self.destination, &task, self.read).await;
+            let result = copy_prepared(
+                &self.source,
+                &self.destination,
+                &task,
+                self.read,
+                self.chunk_size,
+            )
+            .await;
             if result.is_ok() {
                 self.progress.send_modify(|progress| {
                     progress.copied_objects += 1;
