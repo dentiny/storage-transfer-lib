@@ -49,7 +49,7 @@ The following `src/main.rs` copies all file objects to the same keys in the dest
 use std::{env, error::Error, path::Path, time::Duration};
 
 use opendal::{services::S3, Operator};
-use storage_transfer_lib::{RetryConfig, TimeoutConfig, TransferConfig, TransferEngine, TransferLimits};
+use storage_transfer_lib::{RetryConfig, TimeoutConfig, TransferConfig, TransferEngine};
 
 fn bucket(name: &str) -> Result<Operator, Box<dyn Error>> {
     Ok(Operator::new(
@@ -71,7 +71,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let source = bucket(&env::var("SOURCE_BUCKET")?)?;
     let destination = bucket(&env::var("DESTINATION_BUCKET")?)?;
     let config = TransferConfig {
-        limits: TransferLimits::new(1024, 32)?,
         retry: RetryConfig {
             max_retries: 3,
             ..RetryConfig::default()
@@ -80,7 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             operation: Duration::from_secs(30),
             io: Duration::from_secs(30),
         },
-        ..TransferConfig::default()
+        ..TransferConfig::from_env()?
     };
     let mut engine = TransferEngine::new(source, destination, config)?;
     let summary = engine.run_with_report(Path::new("transfer.jsonl")).await?;
@@ -135,7 +134,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
-| `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
+| `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
 | `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
@@ -146,6 +145,29 @@ Each group implements `Default`; override only the groups and fields you need:
 | `retry.max_delay` | 1 second | Maximum retry delay |
 
 Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
+
+Applications can opt into environment configuration with
+`TransferConfig::from_env()?`. Set `STORAGE_TRANSFER_MAX_ONGOING_HTTP_REQUESTS`
+to override the default HTTP concurrency of 64:
+
+```sh
+export STORAGE_TRANSFER_MAX_ONGOING_HTTP_REQUESTS=128
+```
+
+```rust
+use storage_transfer_lib::{TransferConfig, TransferLimits};
+
+let mut config = TransferConfig::from_env()?;
+// An explicit application or request setting takes precedence when applied afterward.
+config.limits = TransferLimits::new(config.limits.max_queued_objects(), 16)?;
+```
+
+An unset variable uses 64. Empty, non-integer, non-UTF-8, zero, overflowing or
+above-semaphore-limit values return an error naming the variable. Other settings
+keep their defaults. `TransferConfig::default()` and `TransferLimits::default()`
+remain independent of the environment; existing applications must call
+`from_env()` to enable this override. Raising HTTP concurrency does not raise the
+32-copy-worker cap described below.
 
 Set `chunk_size` in bytes. It must be positive and within the destination’s
 streaming write limits (5 MiB to 5 GiB for S3). S3 objects must fit within 10,000

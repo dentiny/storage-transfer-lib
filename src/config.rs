@@ -6,7 +6,8 @@ use tokio::sync::Semaphore;
 use crate::{Error, Result};
 
 const DEFAULT_MAX_QUEUED_OBJECTS: usize = 1024;
-const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 32;
+const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 64;
+const HTTP_CONCURRENCY_ENV: &str = "STORAGE_TRANSFER_MAX_ONGOING_HTTP_REQUESTS";
 pub(crate) const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_MAX_RETRIES: usize = 2;
@@ -125,6 +126,34 @@ pub struct TransferConfig {
     pub timeout: TimeoutConfig,
     pub retry: RetryConfig,
     pub read: ReadConfig,
+}
+
+impl TransferConfig {
+    /// Load defaults, overriding HTTP concurrency with
+    /// `STORAGE_TRANSFER_MAX_ONGOING_HTTP_REQUESTS` when set.
+    ///
+    /// Unlike this method, [`Self::default`] does not read the environment.
+    /// Callers can override the returned configuration explicitly afterward.
+    ///
+    /// # Errors
+    /// Returns an error naming the variable if its value is not a UTF-8 integer
+    /// in `1..=tokio::sync::Semaphore::MAX_PERMITS`.
+    pub fn from_env() -> Result<Self> {
+        let mut config = Self::default();
+        let value = match std::env::var(HTTP_CONCURRENCY_ENV) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return Ok(config),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Error::InvalidConfig(HTTP_CONCURRENCY_ENV));
+            }
+        };
+        let concurrency = value
+            .parse::<usize>()
+            .map_err(|_| Error::InvalidConfig(HTTP_CONCURRENCY_ENV))?;
+        let concurrency = validate_limit(HTTP_CONCURRENCY_ENV, concurrency)?.get();
+        config.limits = TransferLimits::new(config.limits.max_queued_objects(), concurrency)?;
+        Ok(config)
+    }
 }
 
 impl Default for TransferConfig {
