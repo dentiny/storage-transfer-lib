@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `TransferEngine::subscribe_stats()` for live directory/file queue sizes, active listing/copy tasks, HTTP occupancy and listing completion, separate from cumulative progress.
+
 - List directories concurrently with non-recursive OpenDAL listers, using independently paginated S3 prefixes and a separate directory-discovery queue. Add `TransferLimits::with_list_concurrency()` (default 128); file backpressure and the shared HTTP limit still apply.
 - Raise default HTTP concurrency from 32 to 64.
 

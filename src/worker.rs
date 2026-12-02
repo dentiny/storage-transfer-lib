@@ -5,6 +5,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::copy::copy_prepared;
 use crate::report::Report;
+use crate::stats::Stats;
 
 use crate::{ObjectTask, ReadConfig, Result, TransferProgress};
 
@@ -16,6 +17,7 @@ pub(crate) struct CopyWorker {
     pub read: ReadConfig,
     pub chunk_size: usize,
     pub progress: watch::Sender<TransferProgress>,
+    pub stats: Stats,
     pub report: Option<Report>,
 }
 
@@ -26,6 +28,8 @@ impl CopyWorker {
             let Some(task) = task else {
                 return Ok(());
             };
+            self.stats.update(|stats| stats.copy_queue_size -= 1);
+            let _copy = self.stats.track(|stats| &mut stats.active_copies);
             let result = copy_prepared(
                 &self.source,
                 &self.destination,

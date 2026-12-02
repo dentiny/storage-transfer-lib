@@ -205,6 +205,47 @@ number of active objects, `chunk_size`, and
 
 ## Progress and reports
 
+`engine.subscribe_stats()` returns a separate `watch::Receiver<TransferStats>`
+for runtime bottleneck diagnosis. Subscribe before starting the transfer:
+
+```rust
+let mut stats = engine.subscribe_stats();
+let transfer = engine.run();
+tokio::pin!(transfer);
+loop {
+    tokio::select! {
+        result = &mut transfer => { result?; break; }
+        changed = stats.changed() => {
+            changed?;
+            let snapshot = *stats.borrow_and_update();
+            println!("{snapshot:?}");
+        }
+    }
+}
+let final_stats = *stats.borrow();
+```
+
+| Gauge | Meaning |
+| --- | --- |
+| `list_queue_size` | Discovered directories waiting for a listing task |
+| `copy_queue_size` | Files waiting for a copy worker, excluding active copies and listing buffers |
+| `active_listings` | Running directory tasks, including those blocked on the copy queue |
+| `active_copies` | File tasks in progress, including audit report writes |
+| `ongoing_http_requests` | Occupied shared HTTP slots, including unread response bodies |
+| `listing_finished` | All source directories were listed successfully; copying may still be running |
+
+A persistently full copy queue suggests copying is slower than listing. An empty
+copy queue with idle copy workers and unfinished listing suggests insufficient
+listing supply. Check HTTP occupancy too: listing and copying share that limit.
+Directory tasks blocked by file backpressure also count as active listings.
+
+Gauges reset at each run and clear on completion, failure, or cancellation;
+`listing_finished` retains whether enumeration completed. Watch updates retain
+only the latest snapshot and can coalesce transitions. Queue publication and
+consumption update gauges at separate steps, so use sustained samples rather
+than interpreting one snapshot as an atomic view of the entire pipeline.
+Stats do not change the cumulative progress or report formats below.
+
 Call `engine.subscribe()` before starting a run to obtain a `tokio::sync::watch::Receiver<TransferProgress>`. Use `changed().await` to observe updates and `borrow_and_update()` to read the latest counters. Watch receivers retain the latest snapshot rather than every update. Release the borrowed snapshot before awaiting again.
 
 Progress includes `listed_objects`, `read_bytes`, `copied_objects`, and `copied_bytes`.

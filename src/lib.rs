@@ -7,6 +7,7 @@ mod http_limit;
 mod operator;
 mod producer;
 mod report;
+mod stats;
 mod validation;
 mod worker;
 
@@ -17,3 +18,4 @@ pub use engine::TransferEngine;
 pub use error::{Error, Result};
 pub use http_limit::HttpConcurrencyLimitLayer;
 pub use producer::BucketProducer;
+pub use stats::TransferStats;
