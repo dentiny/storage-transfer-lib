@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Raise default HTTP concurrency from 32 to 64.
+
 ## 0.2.0
 
 - Make S3 and reqwest support a default-enabled `s3` feature that local-only applications can disable.
