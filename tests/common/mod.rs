@@ -53,8 +53,7 @@ impl TestBucket {
     pub(super) fn key(index: usize) -> String {
         match index {
             0 => "empty".into(),
-            1 => "nested/".into(),
-            _ => format!("nested/深い/object {index}"),
+            _ => format!("object {index}"),
         }
     }
 }
@@ -63,16 +62,13 @@ impl HttpTransport for TestBucket {
     async fn fetch(&self, request: Request<Buffer>) -> Result<Response<HttpBody>> {
         let page = self.requests.fetch_add(1, Ordering::SeqCst);
         assert_eq!(request.method(), "GET");
-        let query = request.uri().query().unwrap();
-        let param = |name| {
-            query.split('&').find_map(|pair| {
-                let (key, value) = pair.split_once('=')?;
-                (key == name).then_some(value)
-            })
-        };
+        let query = form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        let param = |name| query.get(name).map(String::as_str);
         assert_eq!(param("list-type"), Some("2"));
         assert!(param("prefix").is_none());
-        assert!(param("delimiter").is_none());
+        assert_eq!(param("delimiter"), Some("/"));
         let page_size: usize = param("max-keys").unwrap().parse().unwrap();
         assert!((1..=1000).contains(&page_size));
         let start = param("continuation-token")

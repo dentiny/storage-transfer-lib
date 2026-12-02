@@ -1,24 +1,36 @@
 mod common;
+#[path = "common/directory.rs"]
+mod directory;
 
 use common::TestBucket;
-use futures_util::poll;
+use directory::DirectoryBucket;
+use storage_transfer_lib::{BucketProducer, TransferLimits};
 
 #[tokio::test]
 async fn lists_all_pages_with_queue_backpressure() {
     for total in [0, 12, 10_000] {
         let bucket = TestBucket::new(total);
         let (producer, mut queue) = bucket.producer(2);
-        let mut run = Box::pin(producer.run());
+        let run = tokio::spawn(producer.run());
 
         if total > 0 {
-            assert!(poll!(&mut run).is_pending());
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while queue.len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("producer did not fill its bounded queue");
+            // One additional page can be fetched before the next file waits
+            // for queue space; listing must then stop advancing.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
             assert_eq!(queue.len(), 2);
-            assert_eq!(bucket.request_count(), 2);
-            assert!(poll!(&mut run).is_pending());
             assert_eq!(bucket.request_count(), 2);
         }
         let (result, ()) = tokio::join!(run, async {
-            for index in (0..total).filter(|index| *index != 1) {
+            for index in 0..total {
                 let task = queue.recv().await.unwrap();
                 assert_eq!(task.path, TestBucket::key(index));
                 assert_eq!(task.metadata.etag(), Some(format!("etag-{index}").as_str()));
@@ -27,7 +39,30 @@ async fn lists_all_pages_with_queue_backpressure() {
             }
             assert!(queue.recv().await.is_none());
         });
-        result.unwrap();
+        result.unwrap().unwrap();
         assert_eq!(bucket.request_count(), total.div_ceil(2).max(1));
     }
+}
+
+#[tokio::test]
+async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
+    let limits = TransferLimits::new(1, 2)
+        .unwrap()
+        .with_list_concurrency(2)
+        .unwrap();
+    let (producer, mut queue) = BucketProducer::new(DirectoryBucket::source(), limits);
+    let (result, mut paths) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(producer.run(), async {
+            let mut paths = Vec::new();
+            while let Some(task) = queue.recv().await {
+                paths.push(task.path);
+            }
+            paths
+        })
+    })
+    .await
+    .expect("parallel directory listing deadlocked");
+    result.unwrap();
+    paths.sort();
+    assert_eq!(paths, ["a/deep/file", "a/one", "a/two", "b/one", "b/two"]);
 }

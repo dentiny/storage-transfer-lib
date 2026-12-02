@@ -13,6 +13,7 @@ pub(crate) const DEFAULT_MAX_RETRIES: usize = 2;
 pub(crate) const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 const MAX_LIST_PAGE_SIZE: usize = 1000;
+const DEFAULT_LIST_CONCURRENCY: usize = 128;
 const MAX_COPY_WORKERS: usize = 32;
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_COPY_PARTS: u64 = 10_000;
@@ -21,6 +22,7 @@ pub(crate) const MAX_COPY_PARTS: u64 = 10_000;
 pub struct TransferLimits {
     max_queued_objects: NonZeroUsize,
     max_ongoing_http_requests: NonZeroUsize,
+    list_concurrency: NonZeroUsize,
 }
 
 impl TransferLimits {
@@ -31,7 +33,23 @@ impl TransferLimits {
                 "max_ongoing_http_requests",
                 max_ongoing_http_requests,
             )?,
+            list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
         })
+    }
+
+    /// Set the maximum simultaneous directory-list tasks (128 by default).
+    /// HTTP listing requests still share the engine's HTTP concurrency limit.
+    ///
+    /// # Errors
+    /// Returns an error for zero or values above Tokio's semaphore limit.
+    pub fn with_list_concurrency(mut self, concurrency: usize) -> Result<Self> {
+        self.list_concurrency = validate_limit("list_concurrency", concurrency)?;
+        Ok(self)
+    }
+
+    /// Maximum simultaneous directory-list tasks.
+    pub fn list_concurrency(self) -> usize {
+        self.list_concurrency.get()
     }
 
     pub fn max_queued_objects(self) -> usize {

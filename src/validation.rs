@@ -1,8 +1,29 @@
 use opendal::raw::normalize_path;
-use opendal::{Capability, Operator};
+use opendal::{Capability, Entry, Operator};
 
 use crate::config::{MAX_COPY_PARTS, validate_limit};
 use crate::{Error, ObjectTask, Result, TransferConfig};
+
+// Reject ancestors and out-of-directory entries before scheduling more work.
+// Immediate children also ensure that a descendant cannot be visited twice.
+pub(crate) fn validate_child(directory: &str, entry: &Entry) -> Result<()> {
+    let path = entry.path();
+    let prefix = if directory == "/" { "" } else { directory };
+    let relative = path.strip_prefix(prefix).unwrap_or("");
+    let name = if entry.metadata().mode().is_dir() {
+        relative.strip_suffix('/').unwrap_or("")
+    } else {
+        relative
+    };
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.contains('/')
+        || normalize_path(path) != path
+    {
+        return Err(Error::UnsupportedEntry(path.to_owned()));
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_copy(
     source: &Operator,

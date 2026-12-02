@@ -244,11 +244,20 @@ impl TestBucket {
                 .map(|(_, value)| *value)
         };
         assert_eq!(param("list-type"), Some("2"));
-        assert_eq!(
-            param("prefix"),
-            (!self.source_prefix.is_empty()).then_some(self.source_prefix.as_str())
-        );
-        assert!(param("delimiter").is_none());
+        assert_eq!(param("delimiter"), Some("/"));
+        let prefix = param("prefix").unwrap_or("");
+        if prefix == self.source_prefix {
+            let xml = if self.sizes.is_empty() {
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".into()
+            } else {
+                format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>{}objects/</Prefix></CommonPrefixes></ListBucketResult>",
+                    self.source_prefix
+                )
+            };
+            return Self::response(StatusCode::OK, xml);
+        }
+        assert_eq!(prefix, format!("{}objects/", self.source_prefix));
         let start: usize = param("continuation-token").unwrap_or("0").parse().unwrap();
         let limit: usize = param("max-keys").unwrap().parse().unwrap();
         assert_gt!(limit, 0);
