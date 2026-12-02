@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
-use opendal::{Entry, EntryMode, Operator};
+use opendal::{EntryMode, Operator};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::validation::validate_child;
 use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
 
 pub struct BucketProducer {
@@ -109,25 +110,4 @@ impl BucketProducer {
         }
         Ok(())
     }
-}
-
-// Reject ancestors and out-of-directory entries before scheduling more work.
-// Immediate children also ensure that a descendant cannot be visited twice.
-fn validate_child(directory: &str, entry: &Entry) -> Result<()> {
-    let path = entry.path();
-    let prefix = if directory == "/" { "" } else { directory };
-    let relative = path.strip_prefix(prefix).unwrap_or("");
-    let name = if entry.metadata().mode().is_dir() {
-        relative.strip_suffix('/').unwrap_or("")
-    } else {
-        relative
-    };
-    if name.is_empty()
-        || matches!(name, "." | "..")
-        || name.contains('/')
-        || opendal::raw::normalize_path(path) != path
-    {
-        return Err(Error::UnsupportedEntry(path.to_owned()));
-    }
-    Ok(())
 }
