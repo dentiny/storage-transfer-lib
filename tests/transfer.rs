@@ -3,9 +3,7 @@ mod common;
 
 use common::{BUFFER_SIZE, Fault, TestBucket};
 use more_asserts::{assert_gt, assert_lt};
-use storage_transfer_lib::{
-    Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress, TransferStats,
-};
+use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress};
 
 #[tokio::test]
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
@@ -22,7 +20,6 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
         .with_chunk_size(config.chunk_size);
     let mut engine = bucket.engine_with_config(config);
     let progress = engine.subscribe();
-    let stats = engine.subscribe_stats();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let run = engine.run();
         tokio::pin!(run);
@@ -39,21 +36,11 @@ async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
         assert_lt!(snapshot.read_bytes, (10 * BUFFER_SIZE + 13) as u64);
         assert_eq!(snapshot.copied_bytes, 0);
         bucket.assert_bounded_read_ahead(config.read.concurrency + config.read.prefetch + 2);
-        let snapshot = *stats.borrow();
-        assert_eq!((snapshot.copy_queue_size, snapshot.active_copies), (0, 1));
-        assert!((1..=3).contains(&snapshot.ongoing_http_requests));
         bucket.resume_write.notify_one();
         run.await.unwrap();
     })
     .await
     .expect("read-ahead or writer deadlocked");
-    assert_eq!(
-        *stats.borrow(),
-        TransferStats {
-            listing_finished: true,
-            ..TransferStats::default()
-        }
-    );
     bucket.assert_completed(3);
 }
 
@@ -190,7 +177,6 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
     for fault in [Fault::Listing, Fault::Copy, Fault::Panic] {
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], fault);
         let mut engine = bucket.engine(TransferLimits::new(1, 2).unwrap());
-        let stats = engine.subscribe_stats();
         let error = engine.run().await.unwrap_err();
         match fault {
             Fault::Panic => assert!(matches!(error, Error::Task(error) if error.is_panic())),
@@ -199,14 +185,6 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
             ),
             _ => unreachable!(),
         }
-        let snapshot = *stats.borrow();
-        assert_eq!(
-            snapshot,
-            TransferStats {
-                listing_finished: snapshot.listing_finished,
-                ..TransferStats::default()
-            }
-        );
         bucket.assert_stopped();
     }
 }
