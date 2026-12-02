@@ -7,36 +7,48 @@ use tokio::task::JoinSet;
 
 use crate::operator::with_policies;
 use crate::report::Report;
+use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, Result, TransferConfig, TransferProgress,
+    TransferStats,
 };
 
 pub struct TransferEngine {
     source: Operator,
     destination: Operator,
     config: TransferConfig,
+    http_limit: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
+    stats: watch::Sender<TransferStats>,
 }
 
 impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
-        let limits = config.limits;
         validate_transfer(&source, &destination, config.chunk_size)?;
-        let layer = HttpConcurrencyLimitLayer::new(limits.max_ongoing_http_requests())?;
+        let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
+        let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
-            source: with_policies(source.layer(layer.clone()), &config),
-            destination: with_policies(destination.layer(layer), &config),
+            source,
+            destination,
             config,
+            http_limit,
             progress,
+            stats,
         })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<TransferProgress> {
         self.progress.subscribe()
+    }
+
+    /// Observe queue sizes and active work while a transfer is running.
+    /// Release borrowed snapshots before awaiting, as with [`Self::subscribe`].
+    pub fn subscribe_stats(&self) -> watch::Receiver<TransferStats> {
+        self.stats.subscribe()
     }
 
     // A mutable borrow allows one transfer at a time per engine.
@@ -56,18 +68,26 @@ impl TransferEngine {
 
     async fn run_inner(&mut self, report: Option<Report>) -> Result<TransferProgress> {
         self.progress.send_replace(TransferProgress::default());
-        let (producer, queue) = BucketProducer::new(self.source.clone(), self.config.limits);
-        let producer = producer.with_progress(self.progress.clone());
+        let stats_run = StatsRun::new(self.stats.clone());
+        let stats = stats_run.stats.clone();
+        let layer = self.http_limit.clone().with_stats(stats.clone());
+        let source = with_policies(self.source.clone().layer(layer.clone()), &self.config);
+        let destination = with_policies(self.destination.clone().layer(layer), &self.config);
+        let (producer, queue) = BucketProducer::new(source.clone(), self.config.limits);
+        let producer = producer
+            .with_progress(self.progress.clone())
+            .with_stats(stats.clone());
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
         let worker = CopyWorker {
-            source: self.source.clone(),
-            destination: self.destination.clone(),
+            source,
+            destination,
             queue: queue.clone(),
             read: self.config.read,
             chunk_size: self.config.chunk_size,
             progress: self.progress.clone(),
+            stats: stats.clone(),
             report,
         };
         for _ in 0..self.config.limits.worker_count() {
@@ -85,7 +105,9 @@ impl TransferEngine {
                 producer.abort();
                 let mut queue = queue.lock().await;
                 queue.close();
-                while queue.try_recv().is_ok() {}
+                while queue.try_recv().is_ok() {
+                    stats.update(|stats| stats.copy_queue_size -= 1);
+                }
             }
         }
         if let Some(error) = failure {
