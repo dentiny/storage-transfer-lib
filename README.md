@@ -49,7 +49,7 @@ The following `src/main.rs` copies all file objects to the same keys in the dest
 use std::{env, error::Error, path::Path, time::Duration};
 
 use opendal::{services::S3, Operator};
-use storage_transfer_lib::{RetryConfig, TimeoutConfig, TransferConfig, TransferEngine, TransferLimits};
+use storage_transfer_lib::{RetryConfig, TimeoutConfig, TransferConfig, TransferEngine};
 
 fn bucket(name: &str) -> Result<Operator, Box<dyn Error>> {
     Ok(Operator::new(
@@ -71,7 +71,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let source = bucket(&env::var("SOURCE_BUCKET")?)?;
     let destination = bucket(&env::var("DESTINATION_BUCKET")?)?;
     let config = TransferConfig {
-        limits: TransferLimits::new(1024, 32)?,
         retry: RetryConfig {
             max_retries: 3,
             ..RetryConfig::default()
@@ -135,7 +134,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
-| `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
+| `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
 | `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
 | `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
@@ -161,7 +160,7 @@ Tune directory-task concurrency independently of the file queue and HTTP limit:
 ```rust
 use storage_transfer_lib::TransferLimits;
 
-let limits = TransferLimits::new(1024, 32)?.with_list_concurrency(8)?;
+let limits = TransferLimits::new(1024, 64)?.with_list_concurrency(8)?;
 ```
 
 Directory discovery uses a separate, unbounded pending-path queue so it cannot

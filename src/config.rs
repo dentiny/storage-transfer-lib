@@ -6,7 +6,7 @@ use tokio::sync::Semaphore;
 use crate::{Error, Result};
 
 const DEFAULT_MAX_QUEUED_OBJECTS: usize = 1024;
-const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 32;
+const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 64;
 pub(crate) const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_MAX_RETRIES: usize = 2;
