@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Raise default HTTP concurrency from 32 to 64. Add `TransferConfig::from_env()` to load an optional `STORAGE_TRANSFER_MAX_ONGOING_HTTP_REQUESTS` override with validation; `Default` remains independent of the environment.
+- Raise default HTTP concurrency from 32 to 64.
 
 ## 0.2.0
 
