@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- List directories concurrently with non-recursive OpenDAL listers, using independently paginated S3 prefixes and a separate directory-discovery queue. Add `TransferLimits::with_list_concurrency()` (default 128); file backpressure and the shared HTTP limit still apply.
+
 ## 0.2.0
 
 - Make S3 and reqwest support a default-enabled `s3` feature that local-only applications can disable.

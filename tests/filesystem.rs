@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use opendal::{Operator, services::Fs};
-use storage_transfer_lib::{TransferConfig, TransferEngine};
+use storage_transfer_lib::{TransferConfig, TransferEngine, TransferLimits};
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
@@ -25,7 +25,13 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
     let mut engine = TransferEngine::new(
         source.clone(),
         destination.clone(),
-        TransferConfig::default(),
+        TransferConfig {
+            limits: TransferLimits::new(1, 2)
+                .unwrap()
+                .with_list_concurrency(2)
+                .unwrap(),
+            ..TransferConfig::default()
+        },
     )
     .unwrap();
     engine.run_with_report(&report).await.unwrap();

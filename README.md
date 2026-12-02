@@ -2,7 +2,7 @@
 
 A Rust library for copying files between S3-compatible buckets and local filesystem directories using Apache OpenDAL. It preserves relative paths and streams data in bounded chunks. A file counts as copied when its destination writer closes successfully.
 
-The engine recursively lists file objects into a bounded queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes and retries.
+The engine lists directories concurrently into a bounded file queue. All transfers use the same Operator-based listing, copy workers, progress tracking, and reports. Copy workers share one HTTP concurrency limit across source and destination, including listing, reads, multipart writes and retries.
 
 **Source files must remain unchanged for the entire transfer**, including listing
 and copying. This includes contents, sizes, names, copied metadata and the set of files
@@ -134,8 +134,9 @@ Each group implements `Default`; override only the groups and fields you need:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes objects being copied and the current listing page |
+| `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
 | `limits.max_ongoing_http_requests()` | 32 | Shared HTTP request limit across both operators in one engine |
+| `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
 | `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
@@ -145,7 +146,33 @@ Each group implements `Default`; override only the groups and fields you need:
 | `retry.delay` | 100 milliseconds | Initial exponential retry delay |
 | `retry.max_delay` | 1 second | Maximum retry delay |
 
-Set both concurrency limits with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
+Set queue capacity and HTTP concurrency with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
+
+Directory traversal follows the same pattern as
+[storage-deletion-lib](https://github.com/dentiny/storage-deletion-lib): each
+directory is listed non-recursively in its own task, and discovered subdirectories
+are dispatched as task slots become available. S3 requests use a `/` delimiter;
+each prefix has its own sequential pagination. Different directories can be listed
+in parallel, but pages within one directory are sequential. Listing order is
+unspecified. Empty directories are scanned but are not copied.
+
+Tune directory-task concurrency independently of the file queue and HTTP limit:
+
+```rust
+use storage_transfer_lib::TransferLimits;
+
+let limits = TransferLimits::new(1024, 32)?.with_list_concurrency(8)?;
+```
+
+Directory discovery uses a separate, unbounded pending-path queue so it cannot
+deadlock behind the bounded file queue or occupied task slots. Memory includes
+those discovered directory paths, plus up to one backend page and one file
+waiting to be queued per active directory task. A full file queue pauses tasks
+at the next file; it does not cap the total number of files or directories.
+Lower `list_concurrency` when filesystem directory handles or listing buffers
+are constrained. HTTP listing requests share the same engine-wide request limit
+as copying. Dropping the producer future or its receiver, or encountering a
+listing error, cancels outstanding directory tasks.
 
 Set `chunk_size` in bytes. It must be positive and within the destination’s
 streaming write limits (5 MiB to 5 GiB for S3). S3 objects must fit within 10,000
