@@ -23,6 +23,7 @@ pub struct TransferLimits {
     max_queued_objects: NonZeroUsize,
     max_ongoing_http_requests: NonZeroUsize,
     list_concurrency: NonZeroUsize,
+    flat_s3_listing: bool,
 }
 
 impl TransferLimits {
@@ -34,6 +35,7 @@ impl TransferLimits {
                 max_ongoing_http_requests,
             )?,
             list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
+            flat_s3_listing: false,
         })
     }
 
@@ -50,6 +52,17 @@ impl TransferLimits {
     /// Maximum simultaneous directory-list tasks.
     pub fn list_concurrency(self) -> usize {
         self.list_concurrency.get()
+    }
+
+    /// List an S3 source without a delimiter. This can reduce LIST requests
+    /// for many small prefixes and uses one pagination chain for the source.
+    pub fn with_flat_s3_listing(mut self) -> Self {
+        self.flat_s3_listing = true;
+        self
+    }
+
+    pub(crate) fn flat_s3_listing(self) -> bool {
+        self.flat_s3_listing
     }
 
     pub fn max_queued_objects(self) -> usize {

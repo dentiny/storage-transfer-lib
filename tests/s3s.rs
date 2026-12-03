@@ -32,7 +32,7 @@ fn local(path: &Path) -> Operator {
 }
 
 async fn transfer(source: Operator, destination: Operator) {
-    let config = TransferConfig {
+    let mut config = TransferConfig {
         chunk_size: 5 * 1024 * 1024,
         read: ReadConfig {
             concurrency: 4,
@@ -40,6 +40,11 @@ async fn transfer(source: Operator, destination: Operator) {
         },
         ..TransferConfig::default()
     };
+    // s3s-fs returns nested objects directly even when given a delimiter.
+    // Exercise hierarchical S3 listing separately with the paged transport fixture.
+    if source.info().scheme() == "s3" {
+        config.limits = config.limits.with_flat_s3_listing();
+    }
     let mut engine = TransferEngine::new(source, destination, config).unwrap();
     let summary = tokio::time::timeout(Duration::from_secs(30), engine.run())
         .await

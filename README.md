@@ -167,6 +167,10 @@ use storage_transfer_lib::TransferLimits;
 let limits = TransferLimits::new(1024, 64)?.with_list_concurrency(8)?;
 ```
 
+For an S3 source with many small prefixes, `limits.with_flat_s3_listing()`
+selects a delimiter-free listing. This can reduce LIST requests and uses one
+sequential pagination chain for the source. File copies remain concurrent.
+
 Directory discovery uses a separate, unbounded pending-path queue so it cannot
 deadlock behind the bounded file queue or occupied task slots. Memory includes
 those discovered directory paths, plus up to one backend page and one file

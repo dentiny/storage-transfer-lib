@@ -13,7 +13,11 @@ pub(crate) type DirectoryEntries<'a> = BoxStream<'a, Result<DirectoryEntry>>;
 
 /// Supplies source entries to the transfer's directory traversal.
 pub(crate) trait DirectoryLister: Send + Sync {
-    /// Streams entries for one directory without descending into child directories.
+    fn lists_recursively(&self) -> bool {
+        false
+    }
+
+    /// Streams entries for one directory, including descendants when recursive.
     /// `directory` is relative to the source root, with `/` denoting the root
     /// itself. `page_size` is a pagination hint for the backend.
     ///
