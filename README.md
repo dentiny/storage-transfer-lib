@@ -122,7 +122,7 @@ Reports retain relative `path` values and absolute paths for local endpoints.
 Supply non-overlapping roots and an existing source directory. For an `Fs` source,
 `with_local_source_links()` follows symbolic links within the source root and
 stores their contents at the link's relative path. Links outside the root or
-with missing or inaccessible targets are skipped.
+with missing targets are skipped. Other link resolution errors fail the transfer.
 The source must not contain directory link cycles. Use UTF-8 names without
 leading/trailing whitespace.
 Empty directories, permissions, ownership and timestamps are not preserved.

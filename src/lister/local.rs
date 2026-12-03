@@ -31,14 +31,7 @@ impl LocalFsLister {
     async fn resolve_link(&self, path: &str) -> Result<Option<Metadata>> {
         let target = match tokio::fs::canonicalize(self.root.join(path)).await {
             Ok(target) => target,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(new_std_io_error(error).with_context("path", path).into()),
         };
         if !target.starts_with(&self.root) {

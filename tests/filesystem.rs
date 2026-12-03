@@ -80,11 +80,6 @@ async fn local_transfer_follows_links_within_its_root() {
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
     symlink("missing", input.join("dangling")).unwrap();
-    symlink(
-        "checkpoints/shard/debug-core.log",
-        input.join("unresolvable"),
-    )
-    .unwrap();
 
     let mut engine = TransferEngine::new(source, destination, TransferConfig::default())
         .unwrap()
