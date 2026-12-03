@@ -23,12 +23,11 @@ pub(crate) struct CopyWorker {
 }
 
 impl CopyWorker {
-    pub async fn run(self) -> Result<u64> {
-        let mut failed_entries = 0;
+    pub async fn run(self) -> Result<()> {
         loop {
             let task = self.queue.lock().await.recv().await;
             let Some(task) = task else {
-                return Ok(failed_entries);
+                return Ok(());
             };
             self.stats.update(|stats| stats.copy_queue_size -= 1);
             let _copy = self.stats.track(|stats| &mut stats.active_copies);
@@ -57,7 +56,6 @@ impl CopyWorker {
             };
             if self.tolerate_errors && result.as_ref().is_err_and(|error| error.is_tolerable()) {
                 reported?;
-                failed_entries += 1;
             } else {
                 result.and(reported)?;
             }

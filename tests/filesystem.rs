@@ -140,10 +140,8 @@ async fn tolerates_and_reports_dangling_links_only_when_enabled() {
 
     let report = directory.path().join("report.jsonl");
     let mut engine = engine.with_tolerate_errors(true);
-    assert!(matches!(
-        engine.run_with_report(&report).await,
-        Err(Error::PartialTransfer { failed_entries: 1 })
-    ));
+    let progress = engine.run_with_report(&report).await.unwrap();
+    assert_eq!(progress.copied_objects, 1);
     assert_eq!(
         destination.read("good").await.unwrap().to_bytes().as_ref(),
         b"checkpoint"
@@ -163,7 +161,7 @@ async fn tolerates_and_reports_dangling_links_only_when_enabled() {
     }));
     assert_eq!(records.last().unwrap()["type"], "finished");
     assert_eq!(records.last().unwrap()["progress"]["copied_objects"], 1);
-    assert!(records.last().unwrap()["error"].is_string());
+    assert!(records.last().unwrap()["error"].is_null());
 }
 
 #[tokio::test]

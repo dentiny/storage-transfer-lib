@@ -203,12 +203,7 @@ async fn tolerates_permission_denied_on_one_object_and_copies_the_rest() {
     let mut engine = bucket
         .engine(TransferLimits::new(1, 1).unwrap())
         .with_tolerate_errors(true);
-    let progress = engine.subscribe();
-    assert!(matches!(
-        engine.run().await,
-        Err(Error::PartialTransfer { failed_entries: 1 })
-    ));
-    let progress = *progress.borrow();
+    let progress = engine.run().await.unwrap();
     assert_eq!(progress.copied_objects, 1);
     assert_eq!(progress.copied_bytes, 18);
     bucket.assert_stopped();

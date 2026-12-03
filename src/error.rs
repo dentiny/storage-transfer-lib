@@ -13,7 +13,6 @@ pub enum Error {
     Unsupported(String),
     Report(std::io::Error),
     Task(tokio::task::JoinError),
-    PartialTransfer { failed_entries: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -48,9 +47,6 @@ impl fmt::Display for Error {
             Self::Unsupported(reason) => write!(f, "unsupported copy: {reason}"),
             Self::Report(error) => write!(f, "transfer report failed: {error}"),
             Self::Task(error) => write!(f, "transfer task failed: {error}"),
-            Self::PartialTransfer { failed_entries } => {
-                write!(f, "transfer finished with {failed_entries} failed entries")
-            }
             Self::ConsumerClosed => {
                 write!(f, "object queue receiver closed before listing completed")
             }

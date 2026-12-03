@@ -274,10 +274,9 @@ Enable `engine.with_tolerate_errors(true)` to continue after `PermissionDenied`
 or `NotFound` during individual link resolution or object copies. With the
 option disabled, including for dangling symlinks, these failures stop the run.
 Link resolution failures produce an `entry_error` record with the relative
-path and error. Copy failures use the existing `failed` object status. Once the
-remaining entries finish, the run returns `Error::PartialTransfer` with the
-failure count. Other errors, including directory enumeration and report writing
-failures, still stop the run.
+path and error. Copy failures use the existing `failed` object status. The run
+succeeds once the remaining entries finish. Other errors, including directory
+enumeration and report writing failures, still stop the run.
 
 ## Directory-scoped transfers
 
