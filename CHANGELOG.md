@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Add opt-in tolerance for individual `PermissionDenied` and `NotFound` errors. Missing symlink targets now use this policy and are errors by default.
+## 0.3.3
+
+- Add opt-in tolerance for individual `PermissionDenied` and `NotFound` errors. Missing symlink targets now use this policy and are errors by default. (#30)
 
 ## 0.3.2
 
