@@ -55,7 +55,7 @@ impl CopyWorker {
                 }
                 None => Ok(()),
             };
-            if self.tolerate_errors && result.is_err() {
+            if self.tolerate_errors && result.as_ref().is_err_and(|error| error.is_tolerable()) {
                 reported?;
                 failed_entries += 1;
             } else {

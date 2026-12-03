@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in tolerance for individual `PermissionDenied` and `NotFound` errors. Missing symlink targets now use this policy and are errors by default.
+
 ## 0.3.2
 
 - Add `TransferEngine::new_local` for local sources. It follows file and directory symlinks within the source root and skips missing targets while propagating other resolution errors. (#27)

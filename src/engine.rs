@@ -80,10 +80,12 @@ impl TransferEngine {
         })
     }
 
-    /// Continue past individual link resolution and copy failures.
+    /// Continue after `PermissionDenied` or `NotFound` for individual
+    /// link resolutions or object copies. This option is off by default.
     /// Failed entries are recorded when reporting is enabled. A run that
-    /// reaches the end with any such failures returns [`Error::PartialTransfer`].
-    /// Directory enumeration and report failures still stop the run.
+    /// reaches the end with tolerable failures returns [`Error::PartialTransfer`].
+    /// Other errors, including directory enumeration and report failures,
+    /// still stop the run.
     pub fn with_tolerate_errors(mut self, tolerate_errors: bool) -> Self {
         self.tolerate_errors = tolerate_errors;
         self

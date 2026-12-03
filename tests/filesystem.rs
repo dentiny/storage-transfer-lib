@@ -79,7 +79,6 @@ async fn local_transfer_follows_links_within_its_root() {
     let outside = directory.path().join("outside");
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
-    symlink("missing", input.join("dangling")).unwrap();
 
     let mut engine =
         TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
@@ -119,39 +118,35 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn tolerates_entry_failures_and_reports_a_partial_transfer() {
+async fn tolerates_and_reports_dangling_links_only_when_enabled() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("input");
     let source = local(&input);
     let destination = local(&directory.path().join("output"));
+    symlink("missing", input.join("dangling")).unwrap();
+    let mut engine = TransferEngine::new_local(
+        source.clone(),
+        destination.clone(),
+        TransferConfig::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.run().await,
+        Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::NotFound
+    ));
     source.write("good", "checkpoint").await.unwrap();
-    source.write("collision", "new").await.unwrap();
-    destination.write("collision", "existing").await.unwrap();
-    symlink("good/child", input.join("unresolvable")).unwrap();
 
     let report = directory.path().join("report.jsonl");
-    let mut engine =
-        TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
-            .unwrap()
-            .with_tolerate_errors(true);
+    let mut engine = engine.with_tolerate_errors(true);
     assert!(matches!(
         engine.run_with_report(&report).await,
-        Err(Error::PartialTransfer { failed_entries: 2 })
+        Err(Error::PartialTransfer { failed_entries: 1 })
     ));
     assert_eq!(
         destination.read("good").await.unwrap().to_bytes().as_ref(),
         b"checkpoint"
-    );
-    assert_eq!(
-        destination
-            .read("collision")
-            .await
-            .unwrap()
-            .to_bytes()
-            .as_ref(),
-        b"existing"
     );
     let records: Vec<serde_json::Value> = tokio::fs::read_to_string(report)
         .await
@@ -161,11 +156,10 @@ async fn tolerates_entry_failures_and_reports_a_partial_transfer() {
         .collect();
     assert!(records.iter().any(|record| {
         record["type"] == "entry_error"
-            && record["path"] == "unresolvable"
-            && record["error"].is_string()
-    }));
-    assert!(records.iter().any(|record| {
-        record["type"] == "object" && record["path"] == "collision" && record["status"] == "failed"
+            && record["path"] == "dangling"
+            && record["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("NotFound"))
     }));
     assert_eq!(records.last().unwrap()["type"], "finished");
     assert_eq!(records.last().unwrap()["progress"]["copied_objects"], 1);

@@ -122,7 +122,7 @@ impl BucketProducer {
         while let Some((mut path, metadata)) = entries.try_next().await? {
             let metadata = match metadata {
                 Ok(metadata) => metadata,
-                Err(error) if self.tolerate_errors => {
+                Err(error) if self.tolerate_errors && error.is_tolerable() => {
                     if let Some(report) = &self.report {
                         report.entry_error(&path, &error).await?;
                     }
