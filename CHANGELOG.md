@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Add `TransferEngine::new_local` for local sources, with symbolic link resolution built in.
+## 0.3.2
+
+- Add `TransferEngine::new_local` for local sources. It follows file and directory symlinks within the source root and skips missing targets while propagating other resolution errors. (#27)
 
 ## 0.3.1
 
