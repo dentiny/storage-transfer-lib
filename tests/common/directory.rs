@@ -10,10 +10,10 @@ use storage_transfer_lib::HttpConcurrencyLimitLayer;
 use tokio::sync::Barrier;
 
 #[derive(Clone)]
-pub struct DirectoryBucket(Arc<Barrier>);
+pub struct DirectoryBucket(Option<Arc<Barrier>>);
 
 impl DirectoryBucket {
-    pub fn source() -> Operator {
+    pub fn source(require_parallel: bool) -> Operator {
         Operator::new(
             S3::default()
                 .bucket("source")
@@ -27,8 +27,9 @@ impl DirectoryBucket {
         )
         .unwrap()
         .with_context(
-            OperationContext::new()
-                .with_http_transport(HttpTransporter::new(Self(Arc::new(Barrier::new(2))))),
+            OperationContext::new().with_http_transport(HttpTransporter::new(Self(
+                require_parallel.then(|| Arc::new(Barrier::new(2))),
+            ))),
         )
         .layer(HttpConcurrencyLimitLayer::new(2).unwrap())
     }
@@ -52,8 +53,11 @@ impl HttpTransport for DirectoryBucket {
                 .unwrap()
         });
         // A serial lister cannot reach both first pages and will time out.
-        if page == 0 && matches!(prefix, "a/" | "b/") {
-            self.0.wait().await;
+        if page == 0
+            && matches!(prefix, "a/" | "b/")
+            && let Some(barrier) = &self.0
+        {
+            barrier.wait().await;
         }
         let entries: &[&str] = match prefix {
             "" => &["a/", "b/"],
