@@ -5,12 +5,13 @@ use opendal::{EntryMode, Operator};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::lister::{DirectoryLister, OpenDalLister};
 use crate::stats::Stats;
 use crate::validation::validate_child;
 use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
 
 pub struct BucketProducer {
-    source: Operator,
+    lister: Box<dyn DirectoryLister>,
     sender: mpsc::Sender<ObjectTask>,
     list_page_size: usize,
     list_concurrency: usize,
@@ -20,10 +21,17 @@ pub struct BucketProducer {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
+        Self::with_lister(Box::new(OpenDalLister(source)), limits)
+    }
+
+    pub(crate) fn with_lister(
+        lister: Box<dyn DirectoryLister>,
+        limits: TransferLimits,
+    ) -> (Self, mpsc::Receiver<ObjectTask>) {
         let (sender, receiver) = mpsc::channel(limits.max_queued_objects());
         (
             Self {
-                source,
+                lister,
                 sender,
                 list_page_size: limits.list_page_size(),
                 list_concurrency: limits.list_concurrency(),
@@ -93,29 +101,15 @@ impl BucketProducer {
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
-        let mut lister = self
-            .source
-            .lister_with(&directory)
-            .recursive(false)
-            .limit(self.list_page_size)
-            .await?;
-
-        while let Some(entry) = lister.try_next().await? {
-            let (mut path, metadata) = entry.into_parts();
+        let mut entries = self.lister.list(&directory, self.list_page_size).await?;
+        while let Some((mut path, metadata)) = entries.try_next().await? {
             if metadata.mode().is_dir() {
                 if path == directory {
                     continue;
                 }
                 if !path.ends_with('/') {
-                    // The fs service reports directory symlinks without the
-                    // suffix; they are not followed.
-                    if self.source.info().scheme() == "fs" {
-                        continue;
-                    }
-                    // Some S3-compatible servers (e.g. `rclone serve s3` v1.68)
-                    // return common prefixes without the trailing
-                    // delimiter. They are still directories: skipping them
-                    // silently drops everything below them.
+                    // Resolved directory links and some S3 common prefixes
+                    // arrive without a trailing delimiter.
                     path.push('/');
                 }
             }

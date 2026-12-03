@@ -5,6 +5,7 @@ use opendal::Operator;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
+use crate::lister::{DirectoryLister, LocalFsLister, OpenDalLister};
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
@@ -16,7 +17,7 @@ use crate::{
 };
 
 pub struct TransferEngine {
-    source: Operator,
+    source: Source,
     destination: Operator,
     config: TransferConfig,
     http_limit: HttpConcurrencyLimitLayer,
@@ -24,10 +25,46 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
 }
 
+enum Source {
+    OpenDal(Operator),
+    Local(Operator),
+}
+
+impl Source {
+    fn operator(&self) -> &Operator {
+        match self {
+            Self::OpenDal(operator) | Self::Local(operator) => operator,
+        }
+    }
+}
+
 impl TransferEngine {
+    /// Creates an engine that lists the source through the supplied OpenDAL operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration or operator capabilities are invalid.
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
+        Self::from_source(Source::OpenDal(source), destination, config)
+    }
+
+    /// Creates an engine for a source built with OpenDAL's `services::Fs`.
+    /// The local lister resolves symbolic links within the source root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration or operator capabilities are invalid.
+    pub fn new_local(
+        source: Operator,
+        destination: Operator,
+        config: TransferConfig,
+    ) -> Result<Self> {
+        Self::from_source(Source::Local(source), destination, config)
+    }
+
+    fn from_source(source: Source, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
-        validate_transfer(&source, &destination, config.chunk_size)?;
+        validate_transfer(source.operator(), &destination, config.chunk_size)?;
         let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
@@ -71,9 +108,16 @@ impl TransferEngine {
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
         let layer = self.http_limit.clone().with_stats(stats.clone());
-        let source = with_policies(self.source.clone().layer(layer.clone()), &self.config);
+        let source = with_policies(
+            self.source.operator().clone().layer(layer.clone()),
+            &self.config,
+        );
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let (producer, queue) = BucketProducer::new(source.clone(), self.config.limits);
+        let lister: Box<dyn DirectoryLister> = match &self.source {
+            Source::Local(_) => Box::new(LocalFsLister::new(&source, &self.config)),
+            Source::OpenDal(_) => Box::new(OpenDalLister(source.clone())),
+        };
+        let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone());

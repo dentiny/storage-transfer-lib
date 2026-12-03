@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `TransferEngine::new_local` for local sources, with symbolic link resolution built in.
+
 ## 0.3.1
 
 - Descend into S3 common prefixes returned without a trailing delimiter (e.g. `rclone serve s3` v1.68) instead of skipping them, which made a bucket-root transfer finish with zero objects.
