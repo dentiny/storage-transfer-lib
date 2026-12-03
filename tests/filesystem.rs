@@ -22,7 +22,7 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
     }
     source.create_dir("empty-directory/").await.unwrap();
     let report = directory.path().join("report.jsonl");
-    let mut engine = TransferEngine::new(
+    let mut engine = TransferEngine::new_local(
         source.clone(),
         destination.clone(),
         TransferConfig::default(),
@@ -81,9 +81,8 @@ async fn local_transfer_follows_links_within_its_root() {
     symlink(&outside, input.join("external")).unwrap();
     symlink("missing", input.join("dangling")).unwrap();
 
-    let mut engine = TransferEngine::new(source, destination, TransferConfig::default())
-        .unwrap()
-        .with_local_source_links();
+    let mut engine =
+        TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
     assert_eq!(engine.run().await.unwrap().copied_objects, 4);
     for path in [
         "checkpoints/shard",
@@ -108,7 +107,8 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
         source.write("file", vec![0x5a; size]).await.unwrap();
         destination.write("file", "original").await.unwrap();
         let mut engine =
-            TransferEngine::new(source, destination.clone(), TransferConfig::default()).unwrap();
+            TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
+                .unwrap();
         assert!(engine.run().await.is_err());
         assert_eq!(
             destination.read("file").await.unwrap().to_bytes().as_ref(),

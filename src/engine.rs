@@ -17,8 +17,7 @@ use crate::{
 };
 
 pub struct TransferEngine {
-    source: Operator,
-    resolve_local_links: bool,
+    source: Source,
     destination: Operator,
     config: TransferConfig,
     http_limit: HttpConcurrencyLimitLayer,
@@ -26,31 +25,57 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
 }
 
+enum Source {
+    OpenDal(Operator),
+    Local(Operator),
+}
+
+impl Source {
+    fn operator(&self) -> &Operator {
+        match self {
+            Self::OpenDal(operator) | Self::Local(operator) => operator,
+        }
+    }
+}
+
 impl TransferEngine {
+    /// Creates an engine that lists the source through the supplied OpenDAL operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration or operator capabilities are invalid.
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
+        Self::from_source(Source::OpenDal(source), destination, config)
+    }
+
+    /// Creates an engine for a source built with OpenDAL's `services::Fs`.
+    /// The local lister resolves symbolic links within the source root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration or operator capabilities are invalid.
+    pub fn new_local(
+        source: Operator,
+        destination: Operator,
+        config: TransferConfig,
+    ) -> Result<Self> {
+        Self::from_source(Source::Local(source), destination, config)
+    }
+
+    fn from_source(source: Source, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
-        validate_transfer(&source, &destination, config.chunk_size)?;
+        validate_transfer(source.operator(), &destination, config.chunk_size)?;
         let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
             source,
-            resolve_local_links: false,
             destination,
             config,
             http_limit,
             progress,
             stats,
         })
-    }
-
-    /// Resolve symbolic links within an OpenDAL filesystem source's root.
-    ///
-    /// Use this only when the source operator was created with `services::Fs`.
-    #[must_use]
-    pub fn with_local_source_links(mut self) -> Self {
-        self.resolve_local_links = true;
-        self
     }
 
     pub fn subscribe(&self) -> watch::Receiver<TransferProgress> {
@@ -83,12 +108,14 @@ impl TransferEngine {
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
         let layer = self.http_limit.clone().with_stats(stats.clone());
-        let source = with_policies(self.source.clone().layer(layer.clone()), &self.config);
+        let source = with_policies(
+            self.source.operator().clone().layer(layer.clone()),
+            &self.config,
+        );
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let lister: Box<dyn DirectoryLister> = if self.resolve_local_links {
-            Box::new(LocalFsLister::new(&source, &self.config))
-        } else {
-            Box::new(OpenDalLister(source.clone()))
+        let lister: Box<dyn DirectoryLister> = match &self.source {
+            Source::Local(_) => Box::new(LocalFsLister::new(&source, &self.config)),
+            Source::OpenDal(_) => Box::new(OpenDalLister(source.clone())),
         };
         let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer

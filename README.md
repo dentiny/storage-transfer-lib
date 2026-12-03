@@ -109,8 +109,7 @@ use storage_transfer_lib::{TransferConfig, TransferEngine};
 
 let source = Operator::new(Fs::default().root("/data/input"))?;
 let destination = Operator::new(Fs::default().root("/data/output"))?;
-let mut engine =
-    TransferEngine::new(source, destination, TransferConfig::default())?.with_local_source_links();
+let mut engine = TransferEngine::new_local(source, destination, TransferConfig::default())?;
 engine.run().await?;
 ```
 
@@ -120,7 +119,7 @@ the metadata supported by the destination.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
 Supply non-overlapping roots and an existing source directory. For an `Fs` source,
-`with_local_source_links()` follows symbolic links within the source root and
+`TransferEngine::new_local` follows symbolic links within the source root and
 stores their contents at the link's relative path. Links outside the root or
 with missing targets are skipped. Other link resolution errors fail the transfer.
 The source must not contain directory link cycles. Use UTF-8 names without

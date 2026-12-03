@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add opt-in local source link resolution with `with_local_source_links()`.
+- Add `TransferEngine::new_local` for local sources, with symbolic link resolution built in.
 
 ## 0.3.1
 
