@@ -29,7 +29,15 @@ impl LocalFsLister {
     }
 
     async fn resolve_link(&self, path: &str) -> Result<Option<Metadata>> {
-        let target = match tokio::fs::canonicalize(self.root.join(path)).await {
+        let source_path = self.root.join(path);
+        // Checking the link itself avoids traversing absolute targets outside the root.
+        if tokio::fs::read_link(&source_path)
+            .await
+            .is_ok_and(|target| target.is_absolute() && !target.starts_with(&self.root))
+        {
+            return Ok(None);
+        }
+        let target = match tokio::fs::canonicalize(source_path).await {
             Ok(target) => target,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(new_std_io_error(error).with_context("path", path).into()),

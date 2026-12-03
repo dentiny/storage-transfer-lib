@@ -72,6 +72,7 @@ async fn local_transfer_follows_links_within_its_root() {
     source.write("checkpoints/shard", "weights").await.unwrap();
 
     symlink("checkpoints/shard", input.join("file-link")).unwrap();
+    symlink(input.join("checkpoints/shard"), input.join("absolute-link")).unwrap();
     symlink("checkpoints", input.join("directory-link")).unwrap();
     tokio::fs::hard_link(input.join("checkpoints/shard"), input.join("hard-link"))
         .await
@@ -79,14 +80,16 @@ async fn local_transfer_follows_links_within_its_root() {
     let outside = directory.path().join("outside");
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
+    symlink(outside.join("log"), input.join("external-unresolvable")).unwrap();
     symlink("missing", input.join("dangling")).unwrap();
 
     let mut engine =
         TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
-    assert_eq!(engine.run().await.unwrap().copied_objects, 4);
+    assert_eq!(engine.run().await.unwrap().copied_objects, 5);
     for path in [
         "checkpoints/shard",
         "file-link",
+        "absolute-link",
         "directory-link/shard",
         "hard-link",
     ] {
