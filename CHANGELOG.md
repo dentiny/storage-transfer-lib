@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.4
+
+- Prefer newly discovered directories during traversal to reduce directory backlog on wide trees. (#32)
+- Add `TransferLimits::with_flat_s3_listing()` to list S3 sources without a delimiter. This can reduce LIST requests when the source has many small prefixes. (#33)
+
 ## 0.3.3
 
 - Add opt-in tolerance for individual `PermissionDenied` and `NotFound` errors. Missing symlink targets now use this policy and are errors by default. (#30)
