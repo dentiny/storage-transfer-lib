@@ -16,7 +16,7 @@ Requires Rust 1.91 or newer and a Tokio runtime. Add these dependencies to your 
 
 ```toml
 [dependencies]
-storage-transfer-lib = "0.3.2"
+storage-transfer-lib = "0.3.3"
 opendal = { version = "0.59.5", default-features = false, features = ["services-s3", "http-transport-reqwest", "executors-tokio"] }
 tokio = { version = "1.53.3", features = ["macros", "rt"] }
 ```
