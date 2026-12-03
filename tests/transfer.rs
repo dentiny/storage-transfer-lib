@@ -345,7 +345,7 @@ async fn prefixed_collisions_leave_destination_unchanged() {
 }
 
 #[tokio::test]
-async fn rejects_invalid_chunk_sizes_and_excess_parts_before_io() {
+async fn rejects_invalid_chunk_sizes_and_excess_object_size_before_io() {
     use opendal::MetadataBuilder;
     use storage_transfer_lib::{ObjectTask, TransferEngine, copy_object};
 
@@ -395,7 +395,12 @@ async fn rejects_invalid_chunk_sizes_and_excess_parts_before_io() {
         chunk_size: 5 * 1024 * 1024,
         ..TransferConfig::default()
     };
-    task.metadata = MetadataBuilder::file(config.chunk_size as u64 * 10_000 + 1).build();
+    let capability = destination.info().capability();
+    let max_size = capability
+        .write_total_max_size
+        .map(|size| size as u64)
+        .unwrap_or_else(|| capability.write_multi_max_size.unwrap() as u64 * 10_000);
+    task.metadata = MetadataBuilder::file(max_size + 1).build();
     assert!(matches!(
         copy_object(&source, &destination, &task, &config).await,
         Err(Error::Unsupported(_))

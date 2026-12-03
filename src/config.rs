@@ -151,7 +151,7 @@ impl Default for ReadConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferConfig {
     pub limits: TransferLimits,
-    /// Read and write chunk size in bytes (8 MiB by default).
+    /// Read chunk size and minimum S3 write part size in bytes (8 MiB by default).
     pub chunk_size: usize,
     pub timeout: TimeoutConfig,
     pub retry: RetryConfig,
