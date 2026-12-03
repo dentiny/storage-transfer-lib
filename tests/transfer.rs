@@ -144,6 +144,12 @@ async fn existing_destination_is_not_overwritten() {
         assert!(
             matches!(bucket.copy(0).await, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
         );
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 1).unwrap())
+            .with_tolerate_errors(true);
+        assert!(
+            matches!(engine.run().await, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
+        );
         bucket.assert_destination_unchanged();
     }
 }
@@ -176,7 +182,9 @@ async fn transfers_bucket_with_shared_http_limit() {
 async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
     for fault in [Fault::Listing, Fault::Copy, Fault::Panic] {
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], fault);
-        let mut engine = bucket.engine(TransferLimits::new(1, 2).unwrap());
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 2).unwrap())
+            .with_tolerate_errors(matches!(fault, Fault::Listing));
         let error = engine.run().await.unwrap_err();
         match fault {
             Fault::Panic => assert!(matches!(error, Error::Task(error) if error.is_panic())),
@@ -187,6 +195,18 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
         }
         bucket.assert_stopped();
     }
+}
+
+#[tokio::test]
+async fn tolerates_permission_denied_on_one_object_and_copies_the_rest() {
+    let bucket = TestBucket::new(&[17, 18], Fault::Copy);
+    let mut engine = bucket
+        .engine(TransferLimits::new(1, 1).unwrap())
+        .with_tolerate_errors(true);
+    let progress = engine.run().await.unwrap();
+    assert_eq!(progress.copied_objects, 1);
+    assert_eq!(progress.copied_bytes, 18);
+    bucket.assert_stopped();
 }
 
 #[tokio::test(start_paused = true)]

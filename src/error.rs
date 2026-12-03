@@ -17,6 +17,19 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    pub(crate) fn is_tolerable(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(error)
+                if matches!(
+                    error.kind(),
+                    opendal::ErrorKind::PermissionDenied | opendal::ErrorKind::NotFound
+                )
+        )
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use opendal::{Operator, services::Fs};
-use storage_transfer_lib::{TransferConfig, TransferEngine};
+use storage_transfer_lib::{Error, TransferConfig, TransferEngine};
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
@@ -79,7 +79,6 @@ async fn local_transfer_follows_links_within_its_root() {
     let outside = directory.path().join("outside");
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
-    symlink("missing", input.join("dangling")).unwrap();
 
     let mut engine =
         TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
@@ -115,6 +114,54 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
             b"original"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tolerates_and_reports_dangling_links_only_when_enabled() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input");
+    let source = local(&input);
+    let destination = local(&directory.path().join("output"));
+    symlink("missing", input.join("dangling")).unwrap();
+    let mut engine = TransferEngine::new_local(
+        source.clone(),
+        destination.clone(),
+        TransferConfig::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.run().await,
+        Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::NotFound
+    ));
+    source.write("good", "checkpoint").await.unwrap();
+
+    let report = directory.path().join("report.jsonl");
+    let mut engine = engine.with_tolerate_errors(true);
+    let progress = engine.run_with_report(&report).await.unwrap();
+    assert_eq!(progress.copied_objects, 1);
+    assert_eq!(
+        destination.read("good").await.unwrap().to_bytes().as_ref(),
+        b"checkpoint"
+    );
+    let records: Vec<serde_json::Value> = tokio::fs::read_to_string(report)
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(records.iter().any(|record| {
+        record["type"] == "entry_error"
+            && record["path"] == "dangling"
+            && record["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("NotFound"))
+    }));
+    assert_eq!(records.last().unwrap()["type"], "finished");
+    assert_eq!(records.last().unwrap()["progress"]["copied_objects"], 1);
+    assert!(records.last().unwrap()["error"].is_null());
 }
 
 #[tokio::test]

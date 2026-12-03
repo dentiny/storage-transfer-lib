@@ -19,6 +19,7 @@ pub(crate) struct CopyWorker {
     pub progress: watch::Sender<TransferProgress>,
     pub stats: Stats,
     pub report: Option<Report>,
+    pub tolerate_errors: bool,
 }
 
 impl CopyWorker {
@@ -53,7 +54,11 @@ impl CopyWorker {
                 }
                 None => Ok(()),
             };
-            result.and(reported)?;
+            if self.tolerate_errors && result.as_ref().is_err_and(|error| error.is_tolerable()) {
+                reported?;
+            } else {
+                result.and(reported)?;
+            }
         }
     }
 }

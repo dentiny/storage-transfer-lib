@@ -8,7 +8,7 @@ use crate::Result;
 
 pub(crate) use self::{local::LocalFsLister, opendal::OpenDalLister};
 
-pub(crate) type DirectoryEntry = (String, Metadata);
+pub(crate) type DirectoryEntry = (String, Result<Metadata>);
 pub(crate) type DirectoryEntries<'a> = BoxStream<'a, Result<DirectoryEntry>>;
 
 /// Supplies source entries to the transfer's directory traversal.
@@ -19,8 +19,8 @@ pub(crate) trait DirectoryLister: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns setup errors before yielding the stream. Errors encountered
-    /// during enumeration or link resolution are yielded by the stream.
+    /// Returns setup errors before yielding the stream. Enumeration errors
+    /// fail the stream item. Link resolution errors are attached to an entry.
     fn list<'a>(
         &'a self,
         directory: &'a str,

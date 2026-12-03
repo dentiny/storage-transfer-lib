@@ -23,6 +23,7 @@ pub struct TransferEngine {
     http_limit: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
+    tolerate_errors: bool,
 }
 
 enum Source {
@@ -75,7 +76,18 @@ impl TransferEngine {
             http_limit,
             progress,
             stats,
+            tolerate_errors: false,
         })
+    }
+
+    /// Continue after `PermissionDenied` or `NotFound` for individual
+    /// link resolutions or object copies. This option is off by default.
+    /// Skipped entries are recorded when reporting is enabled.
+    /// Other errors, including directory enumeration and report failures,
+    /// still stop the run.
+    pub fn with_tolerate_errors(mut self, tolerate_errors: bool) -> Self {
+        self.tolerate_errors = tolerate_errors;
+        self
     }
 
     pub fn subscribe(&self) -> watch::Receiver<TransferProgress> {
@@ -120,7 +132,8 @@ impl TransferEngine {
         let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer
             .with_progress(self.progress.clone())
-            .with_stats(stats.clone());
+            .with_stats(stats.clone())
+            .with_error_tolerance(self.tolerate_errors, report.clone());
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
@@ -133,6 +146,7 @@ impl TransferEngine {
             progress: self.progress.clone(),
             stats: stats.clone(),
             report,
+            tolerate_errors: self.tolerate_errors,
         };
         for _ in 0..self.config.limits.worker_count() {
             tasks.spawn(worker.clone().run());

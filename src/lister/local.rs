@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use ::opendal::raw::new_std_io_error;
@@ -31,7 +30,6 @@ impl LocalFsLister {
     async fn resolve_link(&self, path: &str) -> Result<Option<Metadata>> {
         let target = match tokio::fs::canonicalize(self.root.join(path)).await {
             Ok(target) => target,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(new_std_io_error(error).with_context("path", path).into()),
         };
         if !target.starts_with(&self.root) {
@@ -52,10 +50,14 @@ impl DirectoryLister for LocalFsLister {
             Ok(entries
                 .try_filter_map(move |(path, metadata)| async move {
                     if metadata.mode() != EntryMode::Unknown {
-                        return Ok(Some((path, metadata)));
+                        return Ok(Some((path, Ok(metadata))));
                     }
                     validate_child(directory, &path, EntryMode::Unknown)?;
-                    Ok(self.resolve_link(&path).await?.map(|target| (path, target)))
+                    Ok(match self.resolve_link(&path).await {
+                        Ok(Some(target)) => Some((path, Ok(target))),
+                        Ok(None) => None,
+                        Err(error) => Some((path, Err(error))),
+                    })
                 })
                 .boxed())
         })

@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::lister::{DirectoryLister, OpenDalLister};
+use crate::report::Report;
 use crate::stats::Stats;
 use crate::validation::validate_child;
 use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
@@ -17,6 +18,8 @@ pub struct BucketProducer {
     list_concurrency: usize,
     progress: Option<watch::Sender<TransferProgress>>,
     stats: Option<Stats>,
+    tolerate_errors: bool,
+    report: Option<Report>,
 }
 
 impl BucketProducer {
@@ -37,6 +40,8 @@ impl BucketProducer {
                 list_concurrency: limits.list_concurrency(),
                 progress: None,
                 stats: None,
+                tolerate_errors: false,
+                report: None,
             },
             receiver,
         )
@@ -49,6 +54,12 @@ impl BucketProducer {
 
     pub(crate) fn with_stats(mut self, stats: Stats) -> Self {
         self.stats = Some(stats);
+        self
+    }
+
+    pub(crate) fn with_error_tolerance(mut self, enabled: bool, report: Option<Report>) -> Self {
+        self.tolerate_errors = enabled;
+        self.report = report;
         self
     }
 
@@ -103,6 +114,16 @@ impl BucketProducer {
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
         let mut entries = self.lister.list(&directory, self.list_page_size).await?;
         while let Some((mut path, metadata)) = entries.try_next().await? {
+            let metadata = match metadata {
+                Ok(metadata) => metadata,
+                Err(error) if self.tolerate_errors && error.is_tolerable() => {
+                    if let Some(report) = &self.report {
+                        report.entry_error(&path, &error).await?;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if metadata.mode().is_dir() {
                 if path == directory {
                     continue;
