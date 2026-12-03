@@ -7,6 +7,7 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use crate::copy::CopyOutcome;
 use crate::{Error, ObjectTask, Result, TransferProgress};
 
 #[derive(Clone)]
@@ -47,7 +48,7 @@ impl Report {
     pub async fn object(
         &self,
         task: &ObjectTask,
-        result: &Result<()>,
+        result: &Result<CopyOutcome>,
         source: &Operator,
         destination: &Operator,
     ) -> Result<()> {
@@ -56,7 +57,11 @@ impl Report {
             source_path: full_path(source, &task.path),
             destination_path: full_path(destination, &task.path),
             bytes: task.metadata.content_length(),
-            status: if result.is_ok() { "copied" } else { "failed" },
+            status: match result {
+                Ok(CopyOutcome::Copied) => "copied",
+                Ok(CopyOutcome::VerifiedExisting) => "verified_existing",
+                Err(_) => "failed",
+            },
             error: result.as_ref().err().map(ToString::to_string),
         })
         .await

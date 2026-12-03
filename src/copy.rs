@@ -5,10 +5,17 @@ use tokio::sync::watch;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
+use crate::verify::verify_existing;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, ReadConfig, Result, TransferConfig,
     TransferProgress,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum CopyOutcome {
+    Copied,
+    VerifiedExisting,
+}
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
 pub async fn copy_object(
@@ -25,9 +32,11 @@ pub async fn copy_object(
         task,
         config.read,
         config.chunk_size,
+        false,
         None,
     )
     .await
+    .map(|_| ())
 }
 
 pub(crate) async fn copy_prepared(
@@ -36,11 +45,16 @@ pub(crate) async fn copy_prepared(
     task: &ObjectTask,
     read: ReadConfig,
     chunk_size: usize,
+    resume: bool,
     progress: Option<&watch::Sender<TransferProgress>>,
-) -> Result<()> {
+) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, chunk_size)?;
     // Listing may omit metadata that needs to be preserved on writes.
     let metadata = source.stat(&task.path).await?;
+    let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
+    if resume && verify_existing(source, destination, task, &write, chunk_size).await? {
+        return Ok(CopyOutcome::VerifiedExisting);
+    }
     let reader = source
         .reader_options(
             &task.path,
@@ -52,12 +66,7 @@ pub(crate) async fn copy_prepared(
             },
         )
         .await?;
-    let mut writer = destination
-        .writer_options(
-            &task.path,
-            write_options(&metadata, destination.info().capability(), write_chunk_size),
-        )
-        .await?;
+    let mut writer = destination.writer_options(&task.path, write).await?;
     if let Err(error) = write_data(reader, &mut writer, task, progress).await {
         return abort(&mut writer, error).await;
     }
@@ -66,7 +75,7 @@ pub(crate) async fn copy_prepared(
     if let Err(error) = writer.close().await {
         return abort(&mut writer, error.into()).await;
     }
-    Ok(())
+    Ok(CopyOutcome::Copied)
 }
 
 async fn write_data(
@@ -92,7 +101,7 @@ async fn write_data(
     Ok(())
 }
 
-async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
+async fn abort(writer: &mut Writer, original: Error) -> Result<CopyOutcome> {
     let _ = writer.abort().await;
     Err(original)
 }

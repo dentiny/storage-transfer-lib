@@ -160,6 +160,38 @@ async fn existing_destination_is_not_overwritten() {
 }
 
 #[tokio::test]
+async fn resumes_only_after_verifying_existing_destination_contents() {
+    for changed in [false, true] {
+        let size = BUFFER_SIZE + 13;
+        let mut contents: Vec<u8> = (0..size).map(|offset| (offset % 251) as u8).collect();
+        if changed {
+            contents[size - 1] ^= 1;
+        }
+        let bucket =
+            TestBucket::new(&[size, 29], Fault::None).with_existing_object(contents.clone());
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 1).unwrap())
+            .with_tolerate_errors(true)
+            .with_verify_existing()
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("resume.jsonl");
+        let result = engine.run_with_report(&path).await;
+        if changed {
+            assert!(matches!(result, Err(Error::ExistingObject { path, reason })
+                if path == "objects/0" && reason.contains("contents differ")));
+        } else {
+            let summary = result.unwrap();
+            assert_eq!(summary.copied_objects, 1);
+            assert_eq!(summary.copied_bytes, 29);
+            let report = tokio::fs::read_to_string(path).await.unwrap();
+            assert!(report.contains("\"status\":\"verified_existing\""));
+        }
+        bucket.assert_existing_object(&contents);
+    }
+}
+
+#[tokio::test]
 async fn transfers_bucket_with_shared_http_limit() {
     let sizes = [0, 17, 2048, BUFFER_SIZE + 13].repeat(2);
     for sizes in [&[][..], sizes.as_slice()] {

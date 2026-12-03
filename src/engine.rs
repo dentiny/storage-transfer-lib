@@ -24,6 +24,7 @@ pub struct TransferEngine {
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
+    resume: bool,
 }
 
 enum Source {
@@ -77,6 +78,7 @@ impl TransferEngine {
             progress,
             stats,
             tolerate_errors: false,
+            resume: false,
         })
     }
 
@@ -88,6 +90,24 @@ impl TransferEngine {
     pub fn with_tolerate_errors(mut self, tolerate_errors: bool) -> Self {
         self.tolerate_errors = tolerate_errors;
         self
+    }
+
+    /// Check existing destination objects byte-for-byte before accepting them.
+    /// The default is to reject existing objects. Writes remain create-only.
+    /// Verified objects are reported separately from newly copied objects.
+    ///
+    /// # Errors
+    /// The destination must support stat and ETag-conditional reads.
+    pub fn with_verify_existing(mut self) -> Result<Self> {
+        let capability = self.destination.info().capability();
+        if !capability.stat || !capability.read || !capability.read_with_if_match {
+            return Err(Error::Unsupported(
+                "verifying existing objects requires destination stat and ETag-conditional reads"
+                    .into(),
+            ));
+        }
+        self.resume = true;
+        Ok(self)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<TransferProgress> {
@@ -149,6 +169,7 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
+            resume: self.resume,
         };
         for _ in 0..self.config.limits.worker_count() {
             tasks.spawn(worker.clone().run());

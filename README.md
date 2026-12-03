@@ -97,6 +97,15 @@ the configured timeout and retry policy; cleanup errors are ignored. Dropping
 the transfer future or terminating the process cannot guarantee cleanup of
 unfinished multipart uploads.
 
+For an opt-in resume, construct the engine with `engine.with_verify_existing()?`.
+This requires destination stat and ETag-conditional reads. The engine keeps an
+existing object only when its size, bytes, and the metadata that would be copied
+match. Comparison uses bounded reads, so verification adds read traffic. A
+verified object has report status `verified_existing` and does not increment
+the newly copied file or byte counters. Mismatched or unverifiable objects stop
+the run. Writes still use create-only semantics, including when another writer
+creates an object after the destination check.
+
 ## Copy local folders
 
 For local-only applications, set `default-features = false` on both this library

@@ -48,7 +48,7 @@ struct ObjectState {
     completed: bool,
     aborted: bool,
     // Existing bytes used to verify create-only writes; None means the destination is absent.
-    existing: Option<&'static [u8]>,
+    existing: Option<Vec<u8>>,
 }
 
 struct State {
@@ -81,7 +81,7 @@ impl TestBucket {
                     .iter()
                     .map(|_| ObjectState {
                         existing: matches!(fault, Fault::ExistingDestination)
-                            .then_some(b"original destination data"),
+                            .then(|| b"original destination data".to_vec()),
                         ..ObjectState::default()
                     })
                     .collect(),
@@ -100,6 +100,19 @@ impl TestBucket {
             source_prefix: String::new(),
             destination_prefix: String::new(),
         }
+    }
+
+    pub fn with_existing_object(self, bytes: Vec<u8>) -> Self {
+        self.state.lock().unwrap().objects[0].existing = Some(bytes);
+        self
+    }
+
+    pub fn assert_existing_object(&self, expected: &[u8]) {
+        let state = self.state.lock().unwrap();
+        assert_eq!(state.objects[0].existing.as_deref(), Some(expected));
+        assert_eq!(state.objects[0].written, 0);
+        assert_eq!(state.objects[0].parts, 0);
+        assert!(!state.objects[0].completed);
     }
 
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
@@ -203,7 +216,7 @@ impl TestBucket {
         let state = self.state.lock().unwrap();
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
             assert_eq!(
-                object.existing,
+                object.existing.as_deref(),
                 Some(b"original destination data".as_slice())
             );
             assert!(!object.completed);
@@ -350,6 +363,26 @@ impl TestBucket {
         response
     }
 
+    fn read_destination(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
+        assert_eq!(request.headers()["if-match"], ETAG);
+        let state = self.state.lock().unwrap();
+        let original = state.objects[index].existing.as_ref().unwrap();
+        let range: BytesRange = request.headers()["range"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let range = range.to_content_range(original.len()).unwrap();
+        let exact = BytesContentRange::default()
+            .with_range(range.start as u64, (range.end - 1) as u64)
+            .with_size(original.len() as u64);
+        let mut response = Self::response(StatusCode::PARTIAL_CONTENT, original[range].to_vec());
+        response
+            .headers_mut()
+            .insert("content-range", exact.to_header().parse().unwrap());
+        response
+    }
+
     fn write(
         &self,
         index: usize,
@@ -492,6 +525,22 @@ impl HttpTransport for TestBucket {
             }
             (&Method::GET, ["", "source", "objects", index], []) => {
                 self.read(index.parse().unwrap(), &request).await
+            }
+            (&Method::HEAD, ["", "destination", "objects", index], []) => {
+                let index = index.parse::<usize>().unwrap();
+                let state = self.state.lock().unwrap();
+                if let Some(bytes) = state.objects[index].existing.as_ref() {
+                    let mut response = self.stat(index, &request);
+                    response
+                        .headers_mut()
+                        .insert("content-length", bytes.len().into());
+                    response
+                } else {
+                    Self::response(StatusCode::NOT_FOUND, "")
+                }
+            }
+            (&Method::GET, ["", "destination", "objects", index], []) => {
+                self.read_destination(index.parse().unwrap(), &request)
             }
             (&Method::PUT, ["", "destination", "objects", index], []) => {
                 self.write(index.parse().unwrap(), &request, None)
