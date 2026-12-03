@@ -23,6 +23,10 @@ enum Record<'a> {
         status: &'static str,
         error: Option<String>,
     },
+    EntryError {
+        path: &'a str,
+        error: String,
+    },
     Finished {
         progress: TransferProgress,
         error: Option<String>,
@@ -66,6 +70,14 @@ impl Report {
         self.append(&Record::Finished {
             progress,
             error: result.as_ref().err().map(ToString::to_string),
+        })
+        .await
+    }
+
+    pub async fn entry_error(&self, path: &str, error: &Error) -> Result<()> {
+        self.append(&Record::EntryError {
+            path,
+            error: error.to_string(),
         })
         .await
     }

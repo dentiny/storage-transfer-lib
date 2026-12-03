@@ -6,6 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::lister::{DirectoryLister, OpenDalLister};
+use crate::report::Report;
 use crate::stats::Stats;
 use crate::validation::validate_child;
 use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
@@ -17,6 +18,8 @@ pub struct BucketProducer {
     list_concurrency: usize,
     progress: Option<watch::Sender<TransferProgress>>,
     stats: Option<Stats>,
+    tolerate_errors: bool,
+    report: Option<Report>,
 }
 
 impl BucketProducer {
@@ -37,6 +40,8 @@ impl BucketProducer {
                 list_concurrency: limits.list_concurrency(),
                 progress: None,
                 stats: None,
+                tolerate_errors: false,
+                report: None,
             },
             receiver,
         )
@@ -52,9 +57,19 @@ impl BucketProducer {
         self
     }
 
+    pub(crate) fn tolerate_errors(mut self, report: Option<Report>) -> Self {
+        self.tolerate_errors = true;
+        self.report = report;
+        self
+    }
+
     // Run alongside the consumer. Queue closure alone does not mean listing succeeded;
     // the caller must also check this result. Dropping this future stops production.
     pub async fn run(self) -> Result<()> {
+        self.run_counting_failures().await.map(drop)
+    }
+
+    pub(crate) async fn run_counting_failures(self) -> Result<u64> {
         let producer = Arc::new(self);
         tokio::select! {
             biased;
@@ -70,9 +85,10 @@ impl BucketProducer {
         }
     }
 
-    async fn produce(self: &Arc<Self>) -> Result<()> {
+    async fn produce(self: &Arc<Self>) -> Result<u64> {
         // Directory discovery must not wait for task slots or file capacity:
         // all listing tasks could otherwise block while trying to queue children.
+        let mut failed_entries = 0;
         let (directories, mut pending) = mpsc::unbounded_channel();
         let mut tasks = JoinSet::new();
         tasks.spawn(self.clone().list_directory("/".into(), directories.clone()));
@@ -85,24 +101,36 @@ impl BucketProducer {
                     tasks.spawn(self.clone().list_directory(directory, directories.clone()));
                 }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                    result.map_err(Error::Task)??;
+                    failed_entries += result.map_err(Error::Task)??;
                 }
             }
         }
-        Ok(())
+        Ok(failed_entries)
     }
 
     async fn list_directory(
         self: Arc<Self>,
         directory: String,
         directories: mpsc::UnboundedSender<String>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let _listing = self
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
         let mut entries = self.lister.list(&directory, self.list_page_size).await?;
+        let mut failed_entries = 0;
         while let Some((mut path, metadata)) = entries.try_next().await? {
+            let metadata = match metadata {
+                Ok(metadata) => metadata,
+                Err(error) if self.tolerate_errors => {
+                    if let Some(report) = &self.report {
+                        report.entry_error(&path, &error).await?;
+                    }
+                    failed_entries += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if metadata.mode().is_dir() {
                 if path == directory {
                     continue;
@@ -140,6 +168,6 @@ impl BucketProducer {
                 EntryMode::Unknown => return Err(Error::UnsupportedEntry(path)),
             }
         }
-        Ok(())
+        Ok(failed_entries)
     }
 }

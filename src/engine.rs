@@ -23,6 +23,7 @@ pub struct TransferEngine {
     http_limit: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
+    tolerate_errors: bool,
 }
 
 enum Source {
@@ -75,7 +76,17 @@ impl TransferEngine {
             http_limit,
             progress,
             stats,
+            tolerate_errors: false,
         })
+    }
+
+    /// Continue past individual link resolution and copy failures.
+    /// Failed entries are recorded when reporting is enabled. A run that
+    /// reaches the end with any such failures returns [`Error::PartialTransfer`].
+    /// Directory enumeration and report failures still stop the run.
+    pub fn with_tolerate_errors(mut self, tolerate_errors: bool) -> Self {
+        self.tolerate_errors = tolerate_errors;
+        self
     }
 
     pub fn subscribe(&self) -> watch::Receiver<TransferProgress> {
@@ -121,8 +132,13 @@ impl TransferEngine {
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone());
+        let producer = if self.tolerate_errors {
+            producer.tolerate_errors(report.clone())
+        } else {
+            producer
+        };
         let mut tasks = JoinSet::new();
-        let producer = tasks.spawn(producer.run());
+        let producer = tasks.spawn(producer.run_counting_failures());
         let queue = Arc::new(Mutex::new(queue));
         let worker = CopyWorker {
             source,
@@ -133,29 +149,35 @@ impl TransferEngine {
             progress: self.progress.clone(),
             stats: stats.clone(),
             report,
+            tolerate_errors: self.tolerate_errors,
         };
         for _ in 0..self.config.limits.worker_count() {
             tasks.spawn(worker.clone().run());
         }
 
         let mut failure = None;
+        let mut failed_entries = 0;
         // After failure, stop listing and queued work, then let active copies finish.
         while let Some(result) = tasks.join_next().await {
-            let result = result.unwrap_or_else(|error| Err(Error::Task(error)));
-            if let Err(error) = result
-                && failure.is_none()
-            {
-                failure = Some(error);
-                producer.abort();
-                let mut queue = queue.lock().await;
-                queue.close();
-                while queue.try_recv().is_ok() {
-                    stats.update(|stats| stats.copy_queue_size -= 1);
+            match result.unwrap_or_else(|error| Err(Error::Task(error))) {
+                Ok(count) => failed_entries += count,
+                Err(error) if failure.is_none() => {
+                    failure = Some(error);
+                    producer.abort();
+                    let mut queue = queue.lock().await;
+                    queue.close();
+                    while queue.try_recv().is_ok() {
+                        stats.update(|stats| stats.copy_queue_size -= 1);
+                    }
                 }
+                Err(_) => {}
             }
         }
         if let Some(error) = failure {
             return Err(error);
+        }
+        if failed_entries > 0 {
+            return Err(Error::PartialTransfer { failed_entries });
         }
         Ok(*self.progress.borrow())
     }

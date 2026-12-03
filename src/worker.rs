@@ -19,14 +19,16 @@ pub(crate) struct CopyWorker {
     pub progress: watch::Sender<TransferProgress>,
     pub stats: Stats,
     pub report: Option<Report>,
+    pub tolerate_errors: bool,
 }
 
 impl CopyWorker {
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self) -> Result<u64> {
+        let mut failed_entries = 0;
         loop {
             let task = self.queue.lock().await.recv().await;
             let Some(task) = task else {
-                return Ok(());
+                return Ok(failed_entries);
             };
             self.stats.update(|stats| stats.copy_queue_size -= 1);
             let _copy = self.stats.track(|stats| &mut stats.active_copies);
@@ -53,7 +55,12 @@ impl CopyWorker {
                 }
                 None => Ok(()),
             };
-            result.and(reported)?;
+            if self.tolerate_errors && result.is_err() {
+                reported?;
+                failed_entries += 1;
+            } else {
+                result.and(reported)?;
+            }
         }
     }
 }

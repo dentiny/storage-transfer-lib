@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use opendal::{Operator, services::Fs};
-use storage_transfer_lib::{TransferConfig, TransferEngine};
+use storage_transfer_lib::{Error, TransferConfig, TransferEngine};
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
@@ -115,6 +115,61 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
             b"original"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tolerates_entry_failures_and_reports_a_partial_transfer() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input");
+    let source = local(&input);
+    let destination = local(&directory.path().join("output"));
+    source.write("good", "checkpoint").await.unwrap();
+    source.write("collision", "new").await.unwrap();
+    destination.write("collision", "existing").await.unwrap();
+    symlink("good/child", input.join("unresolvable")).unwrap();
+
+    let report = directory.path().join("report.jsonl");
+    let mut engine =
+        TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
+            .unwrap()
+            .with_tolerate_errors(true);
+    assert!(matches!(
+        engine.run_with_report(&report).await,
+        Err(Error::PartialTransfer { failed_entries: 2 })
+    ));
+    assert_eq!(
+        destination.read("good").await.unwrap().to_bytes().as_ref(),
+        b"checkpoint"
+    );
+    assert_eq!(
+        destination
+            .read("collision")
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"existing"
+    );
+    let records: Vec<serde_json::Value> = tokio::fs::read_to_string(report)
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(records.iter().any(|record| {
+        record["type"] == "entry_error"
+            && record["path"] == "unresolvable"
+            && record["error"].is_string()
+    }));
+    assert!(records.iter().any(|record| {
+        record["type"] == "object" && record["path"] == "collision" && record["status"] == "failed"
+    }));
+    assert_eq!(records.last().unwrap()["type"], "finished");
+    assert_eq!(records.last().unwrap()["progress"]["copied_objects"], 1);
+    assert!(records.last().unwrap()["error"].is_string());
 }
 
 #[tokio::test]

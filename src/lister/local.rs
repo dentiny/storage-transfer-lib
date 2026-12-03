@@ -52,10 +52,14 @@ impl DirectoryLister for LocalFsLister {
             Ok(entries
                 .try_filter_map(move |(path, metadata)| async move {
                     if metadata.mode() != EntryMode::Unknown {
-                        return Ok(Some((path, metadata)));
+                        return Ok(Some((path, Ok(metadata))));
                     }
                     validate_child(directory, &path, EntryMode::Unknown)?;
-                    Ok(self.resolve_link(&path).await?.map(|target| (path, target)))
+                    Ok(match self.resolve_link(&path).await {
+                        Ok(Some(target)) => Some((path, Ok(target))),
+                        Ok(None) => None,
+                        Err(error) => Some((path, Err(error))),
+                    })
                 })
                 .boxed())
         })
