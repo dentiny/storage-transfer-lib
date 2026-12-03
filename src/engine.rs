@@ -17,6 +17,7 @@ use crate::{
 
 pub struct TransferEngine {
     source: Operator,
+    resolve_local_links: bool,
     destination: Operator,
     config: TransferConfig,
     http_limit: HttpConcurrencyLimitLayer,
@@ -33,12 +34,22 @@ impl TransferEngine {
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
             source,
+            resolve_local_links: false,
             destination,
             config,
             http_limit,
             progress,
             stats,
         })
+    }
+
+    /// Resolve symbolic links within an OpenDAL filesystem source's root.
+    ///
+    /// Use this only when the source operator was created with `services::Fs`.
+    #[must_use]
+    pub fn with_local_source_links(mut self) -> Self {
+        self.resolve_local_links = true;
+        self
     }
 
     pub fn subscribe(&self) -> watch::Receiver<TransferProgress> {
@@ -76,7 +87,7 @@ impl TransferEngine {
         let (producer, queue) = BucketProducer::new(source.clone(), self.config.limits);
         let source = with_policies(source, &self.config);
         let producer = producer
-            .with_config(&self.config)
+            .with_config(&self.config, self.resolve_local_links)
             .with_progress(self.progress.clone())
             .with_stats(stats.clone());
         let mut tasks = JoinSet::new();

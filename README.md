@@ -109,7 +109,8 @@ use storage_transfer_lib::{TransferConfig, TransferEngine};
 
 let source = Operator::new(Fs::default().root("/data/input"))?;
 let destination = Operator::new(Fs::default().root("/data/output"))?;
-let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
+let mut engine =
+    TransferEngine::new(source, destination, TransferConfig::default())?.with_local_source_links();
 engine.run().await?;
 ```
 
@@ -118,10 +119,10 @@ can also be an S3 operator. All listing and I/O use OpenDAL; capabilities select
 the metadata supported by the destination.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
-Supply non-overlapping roots and an existing source directory. Local transfers
-follow symbolic links to files and directories within the source root, storing
-their contents at the link's relative path. Links that point outside the root
-or cannot be resolved because the target is missing or inaccessible are skipped.
+Supply non-overlapping roots and an existing source directory. For an `Fs` source,
+`with_local_source_links()` follows symbolic links within the source root and
+stores their contents at the link's relative path. Links outside the root or
+with missing or inaccessible targets are skipped.
 The source must not contain directory link cycles. Use UTF-8 names without
 leading/trailing whitespace.
 Empty directories, permissions, ownership and timestamps are not preserved.

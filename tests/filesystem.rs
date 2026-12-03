@@ -86,7 +86,9 @@ async fn local_transfer_follows_links_within_its_root() {
     )
     .unwrap();
 
-    let mut engine = TransferEngine::new(source, destination, TransferConfig::default()).unwrap();
+    let mut engine = TransferEngine::new(source, destination, TransferConfig::default())
+        .unwrap()
+        .with_local_source_links();
     assert_eq!(engine.run().await.unwrap().copied_objects, 4);
     for path in [
         "checkpoints/shard",

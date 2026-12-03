@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Follow local symbolic links within the source root and skip links to missing, inaccessible, or external targets.
+- Add opt-in local source link resolution with `with_local_source_links()`.
 
 ## 0.3.1
 

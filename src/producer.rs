@@ -1,5 +1,5 @@
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
@@ -15,6 +15,7 @@ use crate::{Error, ObjectTask, Result, TransferConfig, TransferLimits, TransferP
 
 pub struct BucketProducer {
     source: Operator,
+    local_root: Option<PathBuf>,
     sender: mpsc::Sender<ObjectTask>,
     list_page_size: usize,
     list_concurrency: usize,
@@ -27,7 +28,8 @@ impl BucketProducer {
         let (sender, receiver) = mpsc::channel(limits.max_queued_objects());
         (
             Self {
-                source: listing_operator(source),
+                source,
+                local_root: None,
                 sender,
                 list_page_size: limits.list_page_size(),
                 list_concurrency: limits.list_concurrency(),
@@ -38,7 +40,20 @@ impl BucketProducer {
         )
     }
 
-    pub(crate) fn with_config(mut self, config: &TransferConfig) -> Self {
+    pub(crate) fn with_config(
+        mut self,
+        config: &TransferConfig,
+        resolve_local_links: bool,
+    ) -> Self {
+        if resolve_local_links {
+            self.local_root = Some(PathBuf::from(self.source.info().root()));
+            // Use the underlying lister so OpenDAL's CompleteLayer does not
+            // follow unknown entries before we can resolve them against the root.
+            self.source = Operator::from_parts(
+                self.source.context().clone(),
+                self.source.base_service().clone(),
+            );
+        }
         self.source = with_policies(self.source, config);
         self
     }
@@ -102,8 +117,6 @@ impl BucketProducer {
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
-        let info = self.source.info();
-        let local_root = (info.scheme() == "fs").then(|| info.root());
         let mut lister = self
             .source
             .lister_with(&directory)
@@ -114,10 +127,10 @@ impl BucketProducer {
         while let Some(entry) = lister.try_next().await? {
             let (mut path, mut metadata) = entry.into_parts();
             if metadata.mode() == EntryMode::Unknown
-                && let Some(root) = &local_root
+                && let Some(root) = &self.local_root
             {
                 validate_child(&directory, &path, EntryMode::Unknown)?;
-                let Some(target) = self.resolve_local_link(Path::new(root), &path).await? else {
+                let Some(target) = self.resolve_local_link(root, &path).await? else {
                     continue;
                 };
                 metadata = target;
@@ -179,16 +192,5 @@ impl BucketProducer {
             return Ok(None);
         }
         Ok(Some(self.source.stat(path).await?))
-    }
-}
-
-fn listing_operator(source: Operator) -> Operator {
-    if source.info().scheme() == "fs" {
-        // The native fs lister identifies links as Unknown without following
-        // them. OpenDAL's CompleteLayer stats those entries before returning
-        // them, so local traversal uses the native lister directly.
-        Operator::from_parts(source.context().clone(), source.base_service().clone())
-    } else {
-        source
     }
 }
