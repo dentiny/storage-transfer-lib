@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::TryStreamExt;
 use opendal::{EntryMode, Operator};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::lister::{DirectoryLister, OpenDalLister};
@@ -20,6 +20,12 @@ pub struct BucketProducer {
     stats: Option<Stats>,
     tolerate_errors: bool,
     report: Option<Report>,
+}
+
+#[derive(Default)]
+struct PendingDirectories {
+    paths: Mutex<Vec<String>>,
+    ready: Notify,
 }
 
 impl BucketProducer {
@@ -85,20 +91,28 @@ impl BucketProducer {
     async fn produce(self: &Arc<Self>) -> Result<()> {
         // Directory discovery must not wait for task slots or file capacity:
         // all listing tasks could otherwise block while trying to queue children.
-        let (directories, mut pending) = mpsc::unbounded_channel();
+        let pending = Arc::new(PendingDirectories::default());
         let mut tasks = JoinSet::new();
-        tasks.spawn(self.clone().list_directory("/".into(), directories.clone()));
-        while !tasks.is_empty() || !pending.is_empty() {
-            tokio::select! {
-                Some(directory) = pending.recv(), if tasks.len() < self.list_concurrency => {
-                    if let Some(stats) = &self.stats {
-                        stats.update(|stats| stats.list_queue_size -= 1);
-                    }
-                    tasks.spawn(self.clone().list_directory(directory, directories.clone()));
+        tasks.spawn(self.clone().list_directory("/".into(), pending.clone()));
+        loop {
+            // Prefer newly discovered subtrees when a listing slot opens.
+            while tasks.len() < self.list_concurrency {
+                let Some(directory) = pending.paths.lock().unwrap().pop() else {
+                    break;
+                };
+                if let Some(stats) = &self.stats {
+                    stats.update(|stats| stats.list_queue_size -= 1);
                 }
-                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                tasks.spawn(self.clone().list_directory(directory, pending.clone()));
+            }
+            if tasks.is_empty() {
+                break;
+            }
+            tokio::select! {
+                Some(result) = tasks.join_next() => {
                     result.map_err(Error::Task)??;
                 }
+                _ = pending.ready.notified(), if tasks.len() < self.list_concurrency => {}
             }
         }
         Ok(())
@@ -107,7 +121,7 @@ impl BucketProducer {
     async fn list_directory(
         self: Arc<Self>,
         directory: String,
-        directories: mpsc::UnboundedSender<String>,
+        pending: Arc<PendingDirectories>,
     ) -> Result<()> {
         let _listing = self
             .stats
@@ -165,7 +179,8 @@ impl BucketProducer {
                     if let Some(stats) = &self.stats {
                         stats.update(|stats| stats.list_queue_size += 1);
                     }
-                    directories.send(path).map_err(|_| Error::ConsumerClosed)?;
+                    pending.paths.lock().unwrap().push(path);
+                    pending.ready.notify_one();
                 }
                 EntryMode::Unknown => return Err(Error::UnsupportedEntry(path)),
             }

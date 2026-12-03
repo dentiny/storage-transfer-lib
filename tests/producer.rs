@@ -50,7 +50,7 @@ async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
         .unwrap()
         .with_list_concurrency(2)
         .unwrap();
-    let (producer, mut queue) = BucketProducer::new(DirectoryBucket::source(), limits);
+    let (producer, mut queue) = BucketProducer::new(DirectoryBucket::source(true), limits);
     let (result, mut paths) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(producer.run(), async {
             let mut paths = Vec::new();
@@ -84,4 +84,26 @@ async fn lists_s3_objects_without_a_delimiter_when_enabled() {
     .await
     .expect("flat listing deadlocked");
     result.unwrap();
+}
+
+#[tokio::test]
+async fn prefers_newly_discovered_directories() {
+    let limits = TransferLimits::new(1, 2)
+        .unwrap()
+        .with_list_concurrency(1)
+        .unwrap();
+    let (producer, mut queue) = BucketProducer::new(DirectoryBucket::source(false), limits);
+    let (result, paths) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(producer.run(), async {
+            let mut paths = Vec::new();
+            while let Some(task) = queue.recv().await {
+                paths.push(task.path);
+            }
+            paths
+        })
+    })
+    .await
+    .expect("directory listing deadlocked");
+    result.unwrap();
+    assert_eq!(paths, ["b/one", "b/two", "a/one", "a/two", "a/deep/file"]);
 }

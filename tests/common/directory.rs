@@ -11,20 +11,20 @@ use tokio::sync::Barrier;
 
 #[derive(Clone)]
 pub struct DirectoryBucket {
-    barrier: Arc<Barrier>,
+    barrier: Option<Arc<Barrier>>,
     recursive: bool,
 }
 
 impl DirectoryBucket {
-    pub fn source() -> Operator {
-        Self::operator(false)
+    pub fn source(require_parallel: bool) -> Operator {
+        Self::operator(false, require_parallel)
     }
 
     pub fn flat_source() -> Operator {
-        Self::operator(true)
+        Self::operator(true, false)
     }
 
-    fn operator(recursive: bool) -> Operator {
+    fn operator(recursive: bool, require_parallel: bool) -> Operator {
         Operator::new(
             S3::default()
                 .bucket("source")
@@ -39,7 +39,7 @@ impl DirectoryBucket {
         .unwrap()
         .with_context(
             OperationContext::new().with_http_transport(HttpTransporter::new(Self {
-                barrier: Arc::new(Barrier::new(2)),
+                barrier: require_parallel.then(|| Arc::new(Barrier::new(2))),
                 recursive,
             })),
         )
@@ -65,8 +65,11 @@ impl HttpTransport for DirectoryBucket {
                 .unwrap()
         });
         // A serial lister cannot reach both first pages and will time out.
-        if !self.recursive && page == 0 && matches!(prefix, "a/" | "b/") {
-            self.barrier.wait().await;
+        if page == 0
+            && matches!(prefix, "a/" | "b/")
+            && let Some(barrier) = &self.barrier
+        {
+            barrier.wait().await;
         }
         let entries: &[&str] = match (self.recursive, prefix) {
             (true, "") => &["a/", "a/deep/file", "a/one", "a/two", "b/one", "b/two"],
