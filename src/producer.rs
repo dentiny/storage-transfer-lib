@@ -1,21 +1,17 @@
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
-use opendal::raw::new_std_io_error;
-use opendal::{EntryMode, Metadata, Operator};
+use opendal::{EntryMode, Operator};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::operator::with_policies;
+use crate::lister::{DirectoryLister, OpenDalLister};
 use crate::stats::Stats;
 use crate::validation::validate_child;
-use crate::{Error, ObjectTask, Result, TransferConfig, TransferLimits, TransferProgress};
+use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
 
 pub struct BucketProducer {
-    source: Operator,
-    local_root: Option<PathBuf>,
+    lister: Box<dyn DirectoryLister>,
     sender: mpsc::Sender<ObjectTask>,
     list_page_size: usize,
     list_concurrency: usize,
@@ -25,11 +21,17 @@ pub struct BucketProducer {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
+        Self::with_lister(Box::new(OpenDalLister(source)), limits)
+    }
+
+    pub(crate) fn with_lister(
+        lister: Box<dyn DirectoryLister>,
+        limits: TransferLimits,
+    ) -> (Self, mpsc::Receiver<ObjectTask>) {
         let (sender, receiver) = mpsc::channel(limits.max_queued_objects());
         (
             Self {
-                source,
-                local_root: None,
+                lister,
                 sender,
                 list_page_size: limits.list_page_size(),
                 list_concurrency: limits.list_concurrency(),
@@ -38,24 +40,6 @@ impl BucketProducer {
             },
             receiver,
         )
-    }
-
-    pub(crate) fn with_config(
-        mut self,
-        config: &TransferConfig,
-        resolve_local_links: bool,
-    ) -> Self {
-        if resolve_local_links {
-            self.local_root = Some(PathBuf::from(self.source.info().root()));
-            // Use the underlying lister so OpenDAL's CompleteLayer does not
-            // follow unknown entries before we can resolve them against the root.
-            self.source = Operator::from_parts(
-                self.source.context().clone(),
-                self.source.base_service().clone(),
-            );
-        }
-        self.source = with_policies(self.source, config);
-        self
     }
 
     pub(crate) fn with_progress(mut self, progress: watch::Sender<TransferProgress>) -> Self {
@@ -117,24 +101,8 @@ impl BucketProducer {
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
-        let mut lister = self
-            .source
-            .lister_with(&directory)
-            .recursive(false)
-            .limit(self.list_page_size)
-            .await?;
-
-        while let Some(entry) = lister.try_next().await? {
-            let (mut path, mut metadata) = entry.into_parts();
-            if metadata.mode() == EntryMode::Unknown
-                && let Some(root) = &self.local_root
-            {
-                validate_child(&directory, &path, EntryMode::Unknown)?;
-                let Some(target) = self.resolve_local_link(root, &path).await? else {
-                    continue;
-                };
-                metadata = target;
-            }
+        let mut entries = self.lister.list(&directory, self.list_page_size).await?;
+        while let Some((mut path, metadata)) = entries.try_next().await? {
             if metadata.mode().is_dir() {
                 if path == directory {
                     continue;
@@ -173,24 +141,5 @@ impl BucketProducer {
             }
         }
         Ok(())
-    }
-
-    async fn resolve_local_link(&self, root: &Path, path: &str) -> Result<Option<Metadata>> {
-        let target = match tokio::fs::canonicalize(root.join(path)).await {
-            Ok(target) => target,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(new_std_io_error(error).with_context("path", path).into()),
-        };
-        if !target.starts_with(root) {
-            return Ok(None);
-        }
-        Ok(Some(self.source.stat(path).await?))
     }
 }
