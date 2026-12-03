@@ -1,9 +1,10 @@
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
 use opendal::raw::new_std_io_error;
-use opendal::{EntryMode, Operator};
+use opendal::{EntryMode, Metadata, Operator};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -23,24 +24,10 @@ pub struct BucketProducer {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
-        Self::from_lister(listing_operator(source), limits)
-    }
-
-    pub(crate) fn with_config(
-        source: Operator,
-        config: &TransferConfig,
-    ) -> (Self, mpsc::Receiver<ObjectTask>) {
-        Self::from_lister(
-            with_policies(listing_operator(source), config),
-            config.limits,
-        )
-    }
-
-    fn from_lister(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
         let (sender, receiver) = mpsc::channel(limits.max_queued_objects());
         (
             Self {
-                source,
+                source: listing_operator(source),
                 sender,
                 list_page_size: limits.list_page_size(),
                 list_concurrency: limits.list_concurrency(),
@@ -49,6 +36,11 @@ impl BucketProducer {
             },
             receiver,
         )
+    }
+
+    pub(crate) fn with_config(mut self, config: &TransferConfig) -> Self {
+        self.source = with_policies(self.source, config);
+        self
     }
 
     pub(crate) fn with_progress(mut self, progress: watch::Sender<TransferProgress>) -> Self {
@@ -120,16 +112,23 @@ impl BucketProducer {
             .await?;
 
         while let Some(entry) = lister.try_next().await? {
-            let (mut path, metadata) = entry.into_parts();
+            let (mut path, mut metadata) = entry.into_parts();
+            if metadata.mode() == EntryMode::Unknown
+                && let Some(root) = &local_root
+            {
+                validate_child(&directory, &path, EntryMode::Unknown)?;
+                let Some(target) = self.resolve_local_link(Path::new(root), &path).await? else {
+                    continue;
+                };
+                metadata = target;
+            }
             if metadata.mode().is_dir() {
                 if path == directory {
                     continue;
                 }
                 if !path.ends_with('/') {
-                    // Some S3-compatible servers (e.g. `rclone serve s3` v1.68)
-                    // return common prefixes without the trailing
-                    // delimiter. They are still directories: skipping them
-                    // silently drops everything below them.
+                    // Resolved directory links and some S3 common prefixes
+                    // arrive without a trailing delimiter.
                     path.push('/');
                 }
             }
@@ -157,24 +156,29 @@ impl BucketProducer {
                     }
                     directories.send(path).map_err(|_| Error::ConsumerClosed)?;
                 }
-                EntryMode::Unknown => {
-                    if let Some(root) = &local_root {
-                        let metadata = tokio::fs::symlink_metadata(Path::new(root).join(&path))
-                            .await
-                            .map_err(|error| {
-                                new_std_io_error(error)
-                                    .with_operation("symlink_metadata")
-                                    .with_context("path", &path)
-                            })?;
-                        if metadata.file_type().is_symlink() {
-                            continue;
-                        }
-                    }
-                    return Err(Error::UnsupportedEntry(path));
-                }
+                EntryMode::Unknown => return Err(Error::UnsupportedEntry(path)),
             }
         }
         Ok(())
+    }
+
+    async fn resolve_local_link(&self, root: &Path, path: &str) -> Result<Option<Metadata>> {
+        let target = match tokio::fs::canonicalize(root.join(path)).await {
+            Ok(target) => target,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(new_std_io_error(error).with_context("path", path).into()),
+        };
+        if !target.starts_with(root) {
+            return Ok(None);
+        }
+        Ok(Some(self.source.stat(path).await?))
     }
 }
 

@@ -73,9 +73,10 @@ impl TransferEngine {
         let layer = self.http_limit.clone().with_stats(stats.clone());
         let source = self.source.clone().layer(layer.clone());
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let (producer, queue) = BucketProducer::with_config(source.clone(), &self.config);
+        let (producer, queue) = BucketProducer::new(source.clone(), self.config.limits);
         let source = with_policies(source, &self.config);
         let producer = producer
+            .with_config(&self.config)
             .with_progress(self.progress.clone())
             .with_stats(stats.clone());
         let mut tasks = JoinSet::new();

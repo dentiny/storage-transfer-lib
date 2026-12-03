@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Skip symbolic links when listing a local transfer source, including links to inaccessible targets.
+- Follow local symbolic links within the source root and skip links to missing, inaccessible, or external targets.
 
 ## 0.3.1
 
