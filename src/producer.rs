@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use crate::lister::{DirectoryLister, OpenDalLister};
 use crate::report::Report;
 use crate::stats::Stats;
-use crate::validation::validate_child;
+use crate::validation::{validate_child, validate_descendant};
 use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
 
 pub struct BucketProducer {
@@ -30,7 +30,8 @@ struct PendingDirectories {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
-        Self::with_lister(Box::new(OpenDalLister(source)), limits)
+        let recursive = limits.flat_s3_listing() && source.info().scheme() == "s3";
+        Self::with_lister(Box::new(OpenDalLister { source, recursive }), limits)
     }
 
     pub(crate) fn with_lister(
@@ -126,6 +127,7 @@ impl BucketProducer {
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
+        let recursive = self.lister.lists_recursively();
         let mut entries = self.lister.list(&directory, self.list_page_size).await?;
         while let Some((mut path, metadata)) = entries.try_next().await? {
             let metadata = match metadata {
@@ -148,7 +150,14 @@ impl BucketProducer {
                     path.push('/');
                 }
             }
-            validate_child(&directory, &path, metadata.mode())?;
+            if recursive {
+                validate_descendant(&path, metadata.mode())?;
+                if metadata.mode().is_dir() {
+                    continue;
+                }
+            } else {
+                validate_child(&directory, &path, metadata.mode())?;
+            }
             match metadata.mode() {
                 EntryMode::FILE => {
                     let permit = self

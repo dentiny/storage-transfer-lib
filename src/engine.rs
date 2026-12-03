@@ -5,7 +5,7 @@ use opendal::Operator;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
-use crate::lister::{DirectoryLister, LocalFsLister, OpenDalLister};
+use crate::lister::LocalFsLister;
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
@@ -125,11 +125,13 @@ impl TransferEngine {
             &self.config,
         );
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let lister: Box<dyn DirectoryLister> = match &self.source {
-            Source::Local(_) => Box::new(LocalFsLister::new(&source, &self.config)),
-            Source::OpenDal(_) => Box::new(OpenDalLister(source.clone())),
+        let (producer, queue) = match &self.source {
+            Source::Local(_) => BucketProducer::with_lister(
+                Box::new(LocalFsLister::new(&source, &self.config)),
+                self.config.limits,
+            ),
+            Source::OpenDal(_) => BucketProducer::new(source.clone(), self.config.limits),
         };
-        let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone())

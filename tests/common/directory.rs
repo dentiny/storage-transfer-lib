@@ -10,10 +10,21 @@ use storage_transfer_lib::HttpConcurrencyLimitLayer;
 use tokio::sync::Barrier;
 
 #[derive(Clone)]
-pub struct DirectoryBucket(Option<Arc<Barrier>>);
+pub struct DirectoryBucket {
+    barrier: Option<Arc<Barrier>>,
+    recursive: bool,
+}
 
 impl DirectoryBucket {
     pub fn source(require_parallel: bool) -> Operator {
+        Self::operator(false, require_parallel)
+    }
+
+    pub fn flat_source() -> Operator {
+        Self::operator(true, false)
+    }
+
+    fn operator(recursive: bool, require_parallel: bool) -> Operator {
         Operator::new(
             S3::default()
                 .bucket("source")
@@ -27,9 +38,10 @@ impl DirectoryBucket {
         )
         .unwrap()
         .with_context(
-            OperationContext::new().with_http_transport(HttpTransporter::new(Self(
-                require_parallel.then(|| Arc::new(Barrier::new(2))),
-            ))),
+            OperationContext::new().with_http_transport(HttpTransporter::new(Self {
+                barrier: require_parallel.then(|| Arc::new(Barrier::new(2))),
+                recursive,
+            })),
         )
         .layer(HttpConcurrencyLimitLayer::new(2).unwrap())
     }
@@ -41,7 +53,7 @@ impl HttpTransport for DirectoryBucket {
             form_urlencoded::parse(request.uri().query().unwrap().as_bytes()).collect();
         assert_eq!(
             query.get("delimiter").map(|value| value.as_ref()),
-            Some("/")
+            (!self.recursive).then_some("/")
         );
         assert_eq!(query.get("max-keys").unwrap(), "1");
         let prefix = query.get("prefix").unwrap().strip_prefix("scope/").unwrap();
@@ -55,15 +67,16 @@ impl HttpTransport for DirectoryBucket {
         // A serial lister cannot reach both first pages and will time out.
         if page == 0
             && matches!(prefix, "a/" | "b/")
-            && let Some(barrier) = &self.0
+            && let Some(barrier) = &self.barrier
         {
             barrier.wait().await;
         }
-        let entries: &[&str] = match prefix {
-            "" => &["a/", "b/"],
-            "a/" => &["a/one", "a/two", "a/deep/"],
-            "b/" => &["b/one", "b/two"],
-            "a/deep/" => &["a/deep/file"],
+        let entries: &[&str] = match (self.recursive, prefix) {
+            (true, "") => &["a/", "a/deep/file", "a/one", "a/two", "b/one", "b/two"],
+            (false, "") => &["a/", "b/"],
+            (false, "a/") => &["a/one", "a/two", "a/deep/"],
+            (false, "b/") => &["b/one", "b/two"],
+            (false, "a/deep/") => &["a/deep/file"],
             _ => panic!("unexpected prefix: {prefix}"),
         };
         let key = entries[page];
@@ -77,7 +90,7 @@ impl HttpTransport for DirectoryBucket {
                 page + 1
             ));
         }
-        if key.ends_with('/') {
+        if !self.recursive && key.ends_with('/') {
             xml.push_str(&format!(
                 "<CommonPrefixes><Prefix>scope/{key}</Prefix></CommonPrefixes>"
             ));

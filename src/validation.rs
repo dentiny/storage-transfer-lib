@@ -24,6 +24,19 @@ pub(crate) fn validate_child(directory: &str, path: &str, mode: EntryMode) -> Re
     Ok(())
 }
 
+/// Reject keys that cannot be safely copied under the destination root.
+pub(crate) fn validate_descendant(path: &str, mode: EntryMode) -> Result<()> {
+    let name = if mode.is_dir() {
+        path.strip_suffix('/').unwrap_or("")
+    } else {
+        path
+    };
+    if name.split('/').any(|part| matches!(part, "" | "." | "..")) || normalize_path(path) != path {
+        return Err(Error::UnsupportedEntry(path.to_owned()));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_copy(
     source: &Operator,
     destination: &Operator,

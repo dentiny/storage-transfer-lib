@@ -5,19 +5,28 @@ use crate::{Error, Result};
 
 use super::{DirectoryEntries, DirectoryLister};
 
-pub(crate) struct OpenDalLister(pub(crate) Operator);
+pub(crate) struct OpenDalLister {
+    pub(crate) source: Operator,
+    pub(crate) recursive: bool,
+}
 
 impl DirectoryLister for OpenDalLister {
+    fn lists_recursively(&self) -> bool {
+        self.recursive
+    }
+
     fn list<'a>(
         &'a self,
         directory: &'a str,
         page_size: usize,
     ) -> BoxFuture<'a, Result<DirectoryEntries<'a>>> {
         Box::pin(async move {
-            Ok(open_directory(&self.0, directory, page_size)
-                .await?
-                .map_ok(|(path, metadata)| (path, Ok(metadata)))
-                .boxed())
+            Ok(
+                open_directory(&self.source, directory, page_size, self.recursive)
+                    .await?
+                    .map_ok(|(path, metadata)| (path, Ok(metadata)))
+                    .boxed(),
+            )
         })
     }
 }
@@ -26,10 +35,11 @@ pub(super) async fn open_directory(
     source: &Operator,
     directory: &str,
     page_size: usize,
+    recursive: bool,
 ) -> Result<impl Stream<Item = Result<(String, Metadata)>> + Send> {
     Ok(source
         .lister_with(directory)
-        .recursive(false)
+        .recursive(recursive)
         .limit(page_size)
         .await?
         .map_ok(|entry| entry.into_parts())

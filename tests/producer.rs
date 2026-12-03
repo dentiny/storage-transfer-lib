@@ -68,6 +68,25 @@ async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
 }
 
 #[tokio::test]
+async fn lists_s3_objects_without_a_delimiter_when_enabled() {
+    let limits = TransferLimits::new(1, 2).unwrap().with_flat_s3_listing();
+    let (producer, mut queue) = BucketProducer::new(DirectoryBucket::flat_source(), limits);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(producer.run(), async {
+            for path in ["a/deep/file", "a/one", "a/two", "b/one", "b/two"] {
+                let task = queue.recv().await.unwrap();
+                assert_eq!(task.path, path);
+                assert_eq!(task.metadata.content_length(), 1);
+            }
+            assert!(queue.recv().await.is_none());
+        })
+    })
+    .await
+    .expect("flat listing deadlocked");
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn prefers_newly_discovered_directories() {
     let limits = TransferLimits::new(1, 2)
         .unwrap()

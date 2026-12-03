@@ -46,7 +46,7 @@ impl DirectoryLister for LocalFsLister {
         page_size: usize,
     ) -> BoxFuture<'a, Result<DirectoryEntries<'a>>> {
         Box::pin(async move {
-            let entries = open_directory(&self.source, directory, page_size).await?;
+            let entries = open_directory(&self.source, directory, page_size, false).await?;
             Ok(entries
                 .try_filter_map(move |(path, metadata)| async move {
                     if metadata.mode() != EntryMode::Unknown {
