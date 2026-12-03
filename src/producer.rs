@@ -1,13 +1,16 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
+use opendal::raw::new_std_io_error;
 use opendal::{EntryMode, Operator};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::operator::with_policies;
 use crate::stats::Stats;
 use crate::validation::validate_child;
-use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
+use crate::{Error, ObjectTask, Result, TransferConfig, TransferLimits, TransferProgress};
 
 pub struct BucketProducer {
     source: Operator,
@@ -20,6 +23,20 @@ pub struct BucketProducer {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
+        Self::from_lister(listing_operator(source), limits)
+    }
+
+    pub(crate) fn with_config(
+        source: Operator,
+        config: &TransferConfig,
+    ) -> (Self, mpsc::Receiver<ObjectTask>) {
+        Self::from_lister(
+            with_policies(listing_operator(source), config),
+            config.limits,
+        )
+    }
+
+    fn from_lister(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
         let (sender, receiver) = mpsc::channel(limits.max_queued_objects());
         (
             Self {
@@ -93,6 +110,8 @@ impl BucketProducer {
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.active_listings));
+        let info = self.source.info();
+        let local_root = (info.scheme() == "fs").then(|| info.root());
         let mut lister = self
             .source
             .lister_with(&directory)
@@ -107,11 +126,6 @@ impl BucketProducer {
                     continue;
                 }
                 if !path.ends_with('/') {
-                    // The fs service reports directory symlinks without the
-                    // suffix; they are not followed.
-                    if self.source.info().scheme() == "fs" {
-                        continue;
-                    }
                     // Some S3-compatible servers (e.g. `rclone serve s3` v1.68)
                     // return common prefixes without the trailing
                     // delimiter. They are still directories: skipping them
@@ -143,9 +157,34 @@ impl BucketProducer {
                     }
                     directories.send(path).map_err(|_| Error::ConsumerClosed)?;
                 }
-                EntryMode::Unknown => return Err(Error::UnsupportedEntry(path)),
+                EntryMode::Unknown => {
+                    if let Some(root) = &local_root {
+                        let metadata = tokio::fs::symlink_metadata(Path::new(root).join(&path))
+                            .await
+                            .map_err(|error| {
+                                new_std_io_error(error)
+                                    .with_operation("symlink_metadata")
+                                    .with_context("path", &path)
+                            })?;
+                        if metadata.file_type().is_symlink() {
+                            continue;
+                        }
+                    }
+                    return Err(Error::UnsupportedEntry(path));
+                }
             }
         }
         Ok(())
+    }
+}
+
+fn listing_operator(source: Operator) -> Operator {
+    if source.info().scheme() == "fs" {
+        // The native fs lister identifies links as Unknown without following
+        // them. OpenDAL's CompleteLayer stats those entries before returning
+        // them, so local traversal uses the native lister directly.
+        Operator::from_parts(source.context().clone(), source.base_service().clone())
+    } else {
+        source
     }
 }

@@ -71,9 +71,10 @@ impl TransferEngine {
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
         let layer = self.http_limit.clone().with_stats(stats.clone());
-        let source = with_policies(self.source.clone().layer(layer.clone()), &self.config);
+        let source = self.source.clone().layer(layer.clone());
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let (producer, queue) = BucketProducer::new(source.clone(), self.config.limits);
+        let (producer, queue) = BucketProducer::with_config(source.clone(), &self.config);
+        let source = with_policies(source, &self.config);
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone());

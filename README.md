@@ -118,8 +118,9 @@ can also be an S3 operator. All listing and I/O use OpenDAL; capabilities select
 the metadata supported by the destination.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
-Supply non-overlapping roots and an existing source directory. Link and
-path semantics follow OpenDAL; use UTF-8 names without leading/trailing whitespace.
+Supply non-overlapping roots and an existing source directory. Local directory
+transfers skip symbolic links without following them. Use UTF-8 names without
+leading/trailing whitespace.
 Empty directories, permissions, ownership and timestamps are not preserved.
 Use `Fs` without `atomic_write_dir` for create-only writes. Failed
 writes can leave partial files; inspect them before retrying. Keep reports
