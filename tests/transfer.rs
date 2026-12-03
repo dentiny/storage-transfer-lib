@@ -144,6 +144,11 @@ async fn existing_destination_is_not_overwritten() {
         assert!(
             matches!(bucket.copy(0).await, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
         );
+        bucket.assert_destination_unchanged();
+
+        // The mock tracks one multipart upload per object. Give the engine
+        // its own fixture so it starts with a fresh upload and the same collision.
+        let bucket = TestBucket::new(&[size], Fault::ExistingDestination);
         let mut engine = bucket
             .engine(TransferLimits::new(1, 1).unwrap())
             .with_tolerate_errors(true);
