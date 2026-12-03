@@ -101,15 +101,25 @@ impl BucketProducer {
             .await?;
 
         while let Some(entry) = lister.try_next().await? {
-            if entry.path() == directory && entry.metadata().mode().is_dir() {
-                continue;
+            let (mut path, metadata) = entry.into_parts();
+            if metadata.mode().is_dir() {
+                if path == directory {
+                    continue;
+                }
+                if !path.ends_with('/') {
+                    // The fs service reports directory symlinks without the
+                    // suffix; they are not followed.
+                    if self.source.info().scheme() == "fs" {
+                        continue;
+                    }
+                    // Some S3-compatible servers (e.g. `rclone serve s3` v1.68)
+                    // return common prefixes without the trailing
+                    // delimiter. They are still directories: skipping them
+                    // silently drops everything below them.
+                    path.push('/');
+                }
             }
-            // OpenDAL can report directory symlinks without the directory suffix.
-            if entry.metadata().mode().is_dir() && !entry.path().ends_with('/') {
-                continue;
-            }
-            validate_child(&directory, &entry)?;
-            let (path, metadata) = entry.into_parts();
+            validate_child(&directory, &path, metadata.mode())?;
             match metadata.mode() {
                 EntryMode::FILE => {
                     let permit = self
