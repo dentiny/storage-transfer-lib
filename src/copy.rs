@@ -38,7 +38,7 @@ pub(crate) async fn copy_prepared(
     chunk_size: usize,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
-    validate_copy(source, destination, task, chunk_size)?;
+    let write_chunk_size = validate_copy(source, destination, task, chunk_size)?;
     // Listing may omit metadata that needs to be preserved on writes.
     let metadata = source.stat(&task.path).await?;
     let reader = source
@@ -55,7 +55,7 @@ pub(crate) async fn copy_prepared(
     let mut writer = destination
         .writer_options(
             &task.path,
-            write_options(&metadata, destination.info().capability(), chunk_size),
+            write_options(&metadata, destination.info().capability(), write_chunk_size),
         )
         .await?;
     if let Err(error) = write_data(reader, &mut writer, task, progress).await {

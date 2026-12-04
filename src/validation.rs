@@ -42,10 +42,16 @@ pub(crate) fn validate_copy(
     destination: &Operator,
     task: &ObjectTask,
     chunk_size: usize,
-) -> Result<()> {
+) -> Result<usize> {
     validate_object(task)?;
     validate_operators(source, destination, chunk_size)?;
-    validate_object_size(task.metadata.content_length(), destination, chunk_size)
+    let destination = destination.info();
+    object_write_chunk_size(
+        task.metadata.content_length(),
+        destination.scheme() == "s3",
+        destination.capability(),
+        chunk_size,
+    )
 }
 
 pub(crate) fn validate_transfer(
@@ -102,27 +108,31 @@ fn validate_writer(write: Capability, chunk_size: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_object_size(size: u64, destination: &Operator, chunk_size: usize) -> Result<()> {
-    let write = destination.info().capability();
-    // OpenDAL's capability does not expose a multipart count limit. Retain the
-    // existing S3 preflight bound instead of failing after 10,000 uploads.
-    let part_limit = if destination.info().scheme() == "s3" {
-        (chunk_size as u64).saturating_mul(MAX_COPY_PARTS)
+fn object_write_chunk_size(
+    size: u64,
+    s3: bool,
+    write: Capability,
+    chunk_size: usize,
+) -> Result<usize> {
+    let part_size = if s3 {
+        (chunk_size as u64).max(size.div_ceil(MAX_COPY_PARTS))
     } else {
-        u64::MAX
+        chunk_size as u64
     };
-    let max_size = part_limit.min(
-        write
-            .write_total_max_size
-            .map(|size| size as u64)
-            .unwrap_or(u64::MAX),
-    );
-    if size > max_size {
+    if let Some(max_size) = write.write_total_max_size
+        && size > max_size as u64
+    {
         return Err(Error::Unsupported(format!(
             "object size {size} exceeds the supported maximum {max_size}"
         )));
     }
-    Ok(())
+    let max_part_size = write.write_multi_max_size.unwrap_or(usize::MAX) as u64;
+    if part_size > max_part_size {
+        return Err(Error::Unsupported(format!(
+            "write part size {part_size} exceeds the supported maximum {max_part_size}"
+        )));
+    }
+    Ok(part_size as usize)
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
@@ -155,4 +165,57 @@ pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::object_write_chunk_size;
+    use crate::Error;
+    use opendal::Capability;
+
+    #[test]
+    fn sizes_large_s3_parts_without_increasing_other_chunk_sizes() {
+        let chunk = 8 * 1024 * 1024;
+        let capability = Capability {
+            write_multi_max_size: Some(64 * 1024 * 1024),
+            ..Capability::default()
+        };
+        for (size, configured, expected) in [
+            (chunk as u64 * 10_000, chunk, chunk),
+            (chunk as u64 * 10_000 + 1, chunk, chunk + 1),
+            (98_305_579_128, chunk, 9_830_558),
+            (107_034_817_925, chunk, 10_703_482),
+            (107_034_817_925, 2 * chunk, 2 * chunk),
+        ] {
+            assert_eq!(
+                object_write_chunk_size(size, true, capability, configured).unwrap(),
+                expected,
+            );
+        }
+        assert_eq!(
+            object_write_chunk_size(107_034_817_925, false, capability, chunk).unwrap(),
+            chunk,
+        );
+    }
+
+    #[test]
+    fn still_rejects_objects_beyond_destination_limits() {
+        let chunk = 8 * 1024 * 1024;
+        let capability = Capability {
+            write_multi_max_size: Some(chunk),
+            ..Capability::default()
+        };
+        assert!(matches!(
+            object_write_chunk_size(chunk as u64 * 10_000 + 1, true, capability, chunk),
+            Err(Error::Unsupported(_)),
+        ));
+        let capability = Capability {
+            write_total_max_size: Some(2 * chunk),
+            ..capability
+        };
+        assert!(matches!(
+            object_write_chunk_size((2 * chunk + 1) as u64, true, capability, chunk),
+            Err(Error::Unsupported(_)),
+        ));
+    }
 }

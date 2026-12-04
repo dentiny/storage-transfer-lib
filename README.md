@@ -132,7 +132,7 @@ outside the source tree.
 ## Configuration
 
 `TransferConfig` groups `timeout: TimeoutConfig`, `retry: RetryConfig`, and
-`read: ReadConfig`, alongside `limits: TransferLimits` and a shared `chunk_size`.
+`read: ReadConfig`, alongside `limits: TransferLimits` and `chunk_size`.
 Each group implements `Default`; override only the groups and fields you need:
 
 | Setting | Default | Meaning |
@@ -140,7 +140,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
 | `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
 | `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
-| `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
+| `chunk_size` | 8 MiB | Read chunk size and base write chunk size in bytes |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
@@ -182,8 +182,10 @@ as copying. Dropping the producer future or its receiver, or encountering a
 listing error, cancels outstanding directory tasks.
 
 Set `chunk_size` in bytes. It must be positive and within the destination’s
-streaming write limits (5 MiB to 5 GiB for S3). S3 objects must fit within 10,000
-chunks.
+streaming write limits (5 MiB to 5 GiB for S3). For a large S3 object, the
+engine raises only the write part size enough to stay within 10,000 parts. Reads
+keep the configured chunk size. The destination's part and object size limits
+still apply.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. An exponential backoff with random jitter spreads retries from concurrent workers. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
