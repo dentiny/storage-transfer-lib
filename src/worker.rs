@@ -7,15 +7,14 @@ use crate::copy::copy_prepared;
 use crate::report::Report;
 use crate::stats::Stats;
 
-use crate::{ObjectTask, ReadConfig, Result, TransferProgress};
+use crate::{ObjectTask, Result, TransferConfig, TransferProgress};
 
 #[derive(Clone)]
 pub(crate) struct CopyWorker {
     pub source: Operator,
     pub destination: Operator,
     pub queue: Arc<Mutex<mpsc::Receiver<ObjectTask>>>,
-    pub read: ReadConfig,
-    pub chunk_size: usize,
+    pub config: TransferConfig,
     pub progress: watch::Sender<TransferProgress>,
     pub stats: Stats,
     pub report: Option<Report>,
@@ -35,8 +34,7 @@ impl CopyWorker {
                 &self.source,
                 &self.destination,
                 &task,
-                self.read,
-                self.chunk_size,
+                &self.config,
                 Some(&self.progress),
             )
             .await;

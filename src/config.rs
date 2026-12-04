@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
@@ -16,12 +16,14 @@ const MAX_LIST_PAGE_SIZE: usize = 1000;
 const DEFAULT_LIST_CONCURRENCY: usize = 128;
 const MAX_COPY_WORKERS: usize = 32;
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_PARTS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferLimits {
     max_queued_objects: NonZeroUsize,
     max_ongoing_http_requests: NonZeroUsize,
     list_concurrency: NonZeroUsize,
+    max_parts: NonZeroU64,
     flat_s3_listing: bool,
 }
 
@@ -34,6 +36,7 @@ impl TransferLimits {
                 max_ongoing_http_requests,
             )?,
             list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
+            max_parts: DEFAULT_MAX_PARTS,
             flat_s3_listing: false,
         })
     }
@@ -51,6 +54,20 @@ impl TransferLimits {
     /// Maximum simultaneous directory-list tasks.
     pub fn list_concurrency(self) -> usize {
         self.list_concurrency.get()
+    }
+
+    /// Set the maximum number of write parts per object (10,000 by default).
+    ///
+    /// # Errors
+    /// Returns an error for zero.
+    pub fn with_max_parts(mut self, max_parts: u64) -> Result<Self> {
+        self.max_parts = NonZeroU64::new(max_parts).ok_or(Error::InvalidConfig("max_parts"))?;
+        Ok(self)
+    }
+
+    /// Maximum number of write parts per object.
+    pub fn max_parts(self) -> NonZeroU64 {
+        self.max_parts
     }
 
     /// List an S3 source without a delimiter. This can reduce LIST requests
@@ -150,7 +167,7 @@ impl Default for ReadConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferConfig {
     pub limits: TransferLimits,
-    /// Read chunk size and minimum S3 write part size in bytes (8 MiB by default).
+    /// Read chunk size and minimum write part size in bytes (8 MiB by default).
     pub chunk_size: usize,
     pub timeout: TimeoutConfig,
     pub retry: RetryConfig,

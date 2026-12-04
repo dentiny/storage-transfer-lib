@@ -6,8 +6,6 @@ use opendal::{Capability, EntryMode, Operator};
 use crate::config::validate_limit;
 use crate::{Error, ObjectTask, Result, TransferConfig};
 
-const S3_MAX_PARTS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
-
 // Reject ancestors and out-of-directory entries before scheduling more work.
 // Immediate children also ensure that a descendant cannot be visited twice.
 pub(crate) fn validate_child(directory: &str, path: &str, mode: EntryMode) -> Result<()> {
@@ -45,16 +43,15 @@ pub(crate) fn validate_copy(
     source: &Operator,
     destination: &Operator,
     task: &ObjectTask,
-    chunk_size: usize,
+    config: &TransferConfig,
 ) -> Result<usize> {
     validate_object(task)?;
-    validate_operators(source, destination, chunk_size)?;
-    let destination = destination.info();
+    validate_operators(source, destination, config.chunk_size)?;
     object_write_chunk_size(
         task.metadata.content_length(),
-        (destination.scheme() == "s3").then_some(S3_MAX_PARTS),
-        destination.capability(),
-        chunk_size,
+        config.limits.max_parts(),
+        destination.info().capability(),
+        config.chunk_size,
     )
 }
 
@@ -114,14 +111,11 @@ fn validate_writer(write: Capability, chunk_size: usize) -> Result<()> {
 
 fn object_write_chunk_size(
     size: u64,
-    max_parts: Option<NonZeroU64>,
+    max_parts: NonZeroU64,
     write: Capability,
     chunk_size: usize,
 ) -> Result<usize> {
-    let part_size = match max_parts {
-        Some(limit) => (chunk_size as u64).max(size.div_ceil(limit.get())),
-        None => chunk_size as u64,
-    };
+    let part_size = (chunk_size as u64).max(size.div_ceil(max_parts.get()));
     if let Some(max_size) = write.write_total_max_size
         && size > max_size as u64
     {
@@ -172,17 +166,15 @@ pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use opendal::{Capability, MetadataBuilder, Operator, services::Fs};
 
-    use opendal::Capability;
-
-    use super::{S3_MAX_PARTS, object_write_chunk_size};
-    use crate::Error;
+    use super::{object_write_chunk_size, validate_copy};
+    use crate::{Error, ObjectTask, TransferConfig, TransferLimits};
 
     #[test]
-    fn sizes_large_s3_parts_without_increasing_other_chunk_sizes() {
+    fn sizes_large_parts_with_the_default_limit() {
         let chunk = 8 * 1024 * 1024;
-        let max_parts = Some(S3_MAX_PARTS);
+        let max_parts = TransferLimits::default().max_parts();
         let capability = Capability {
             write_multi_max_size: Some(64 * 1024 * 1024),
             ..Capability::default()
@@ -199,20 +191,34 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn uses_the_configured_part_limit_for_local_destinations() {
+        let directory = tempfile::tempdir().unwrap();
+        let operator =
+            Operator::new(Fs::default().root(directory.path().to_str().unwrap())).unwrap();
+        let task = ObjectTask {
+            path: "object".into(),
+            metadata: MetadataBuilder::file(10).build(),
+        };
+        let limits = TransferLimits::default();
+        assert!(limits.with_max_parts(0).is_err());
+        let config = TransferConfig {
+            chunk_size: 2,
+            limits: limits.with_max_parts(3).unwrap(),
+            ..TransferConfig::default()
+        };
         assert_eq!(
-            object_write_chunk_size(107_034_817_925, None, capability, chunk).unwrap(),
-            chunk,
-        );
-        assert_eq!(
-            object_write_chunk_size(10, NonZeroU64::new(3), capability, 1).unwrap(),
-            4,
+            validate_copy(&operator, &operator, &task, &config).unwrap(),
+            4
         );
     }
 
     #[test]
     fn still_rejects_objects_beyond_destination_limits() {
         let chunk = 8 * 1024 * 1024;
-        let max_parts = Some(S3_MAX_PARTS);
+        let max_parts = TransferLimits::default().max_parts();
         let capability = Capability {
             write_multi_max_size: Some(chunk),
             ..Capability::default()
