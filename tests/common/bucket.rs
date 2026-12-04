@@ -302,12 +302,8 @@ impl TestBucket {
 
     fn stat(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
         assert!(!request.headers().contains_key("if-match"));
-        if index == 0 {
-            match self.fault {
-                Fault::Panic => panic!("injected worker panic"),
-                Fault::Copy => return Self::response(StatusCode::FORBIDDEN, ""),
-                _ => {}
-            }
+        if let Some(response) = self.source_fault(index) {
+            return response;
         }
         let mut response = Self::response(StatusCode::OK, "");
         response
@@ -319,7 +315,21 @@ impl TestBucket {
         response
     }
 
+    fn source_fault(&self, index: usize) -> Option<Response<Buffer>> {
+        if index == 0 {
+            match self.fault {
+                Fault::Panic => panic!("injected worker panic"),
+                Fault::Copy => return Some(Self::response(StatusCode::FORBIDDEN, "")),
+                _ => {}
+            }
+        }
+        None
+    }
+
     async fn read(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
+        if let Some(response) = self.source_fault(index) {
+            return response;
+        }
         if matches!(self.fault, Fault::Throttled) && self.state.lock().unwrap().failed_reads == 0 {
             self.state.lock().unwrap().failed_reads += 1;
             return Self::response(StatusCode::TOO_MANY_REQUESTS, "");

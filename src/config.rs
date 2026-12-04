@@ -25,7 +25,6 @@ pub struct TransferLimits {
     list_concurrency: NonZeroUsize,
     max_parts: NonZeroU64,
     flat_s3_listing: bool,
-    s3_read_metadata: bool,
 }
 
 impl TransferLimits {
@@ -39,7 +38,6 @@ impl TransferLimits {
             list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
             max_parts: DEFAULT_MAX_PARTS,
             flat_s3_listing: false,
-            s3_read_metadata: false,
         })
     }
 
@@ -81,17 +79,6 @@ impl TransferLimits {
 
     pub(crate) fn flat_s3_listing(self) -> bool {
         self.flat_s3_listing
-    }
-
-    /// Take source metadata from the GET response for non-empty S3 objects
-    /// that fit in one read chunk. Fall back to stat if GET provides no metadata.
-    pub fn with_s3_read_metadata(mut self) -> Self {
-        self.s3_read_metadata = true;
-        self
-    }
-
-    pub(crate) fn s3_read_metadata(self) -> bool {
-        self.s3_read_metadata
     }
 
     pub fn max_queued_objects(self) -> usize {

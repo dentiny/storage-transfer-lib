@@ -46,11 +46,7 @@ pub(crate) async fn copy_prepared(
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    let metadata = if config.limits.s3_read_metadata()
-        && source.info().scheme() == "s3"
-        && size > 0
-        && size <= config.chunk_size as u64
-    {
+    let metadata = if source.info().scheme() == "s3" && size > 0 {
         if resume && let Some(target) = existing_metadata(destination, &task.path).await? {
             let source_metadata = source.stat(&task.path).await?;
             verify_metadata(&task.path, &source_metadata, &target)?;
