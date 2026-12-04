@@ -1,11 +1,11 @@
-use futures_util::TryStreamExt;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use opendal::options::{ReaderOptions, WriteOptions};
-use opendal::{Capability, ErrorKind, Metadata, Operator, Reader, Writer};
+use opendal::{Buffer, Capability, ErrorKind, Metadata, Operator, Writer};
 use tokio::sync::watch;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
-use crate::verify::verify_existing;
+use crate::verify::{existing_metadata, verify_existing, verify_metadata};
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
@@ -45,12 +45,26 @@ pub(crate) async fn copy_prepared(
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
-    // Listing may omit metadata that needs to be preserved on writes.
-    let metadata = source.stat(&task.path).await?;
-    if resume && verify_existing(destination, &task.path, &metadata).await? {
-        return Ok(CopyOutcome::SkippedExisting);
-    }
-    let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
+    let size = task.metadata.content_length();
+    let metadata = if config.limits.s3_read_metadata()
+        && source.info().scheme() == "s3"
+        && size > 0
+        && size <= config.chunk_size as u64
+    {
+        if resume && let Some(target) = existing_metadata(destination, &task.path).await? {
+            let source_metadata = source.stat(&task.path).await?;
+            verify_metadata(&task.path, &source_metadata, &target)?;
+            return Ok(CopyOutcome::SkippedExisting);
+        }
+        None
+    } else {
+        // Listing lacks headers such as Content-Type and user metadata.
+        let metadata = source.stat(&task.path).await?;
+        if resume && verify_existing(destination, &task.path, &metadata).await? {
+            return Ok(CopyOutcome::SkippedExisting);
+        }
+        Some(metadata)
+    };
     let reader = source
         .reader_options(
             &task.path,
@@ -62,7 +76,30 @@ pub(crate) async fn copy_prepared(
             },
         )
         .await?;
-    match write_object(destination, task, write, reader, progress).await {
+    // Poll the same bounded stream used for copying so the first GET can also
+    // supply metadata. Keep that first buffer for the write.
+    let mut stream = reader.clone().into_stream(0..size).await?;
+    let (metadata, first) = match metadata {
+        Some(metadata) => (metadata, None),
+        None => {
+            let first = stream.try_next().await?;
+            let metadata = match reader.metadata() {
+                Some(metadata) => metadata.clone(),
+                None => source.stat(&task.path).await?,
+            };
+            if first.is_none() || metadata.content_length() != size {
+                return Err(opendal::Error::new(
+                    ErrorKind::ConditionNotMatch,
+                    "source size changed before copying",
+                )
+                .into());
+            }
+            (metadata, first)
+        }
+    };
+    let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
+    let data = stream::iter(first.map(Ok)).chain(stream);
+    match write_object(destination, task, write, data, progress).await {
         Ok(()) => Ok(CopyOutcome::Copied),
         Err(Error::Storage(error))
             if resume
@@ -86,11 +123,11 @@ async fn write_object(
     destination: &Operator,
     task: &ObjectTask,
     write: WriteOptions,
-    reader: Reader,
+    data: impl Stream<Item = opendal::Result<Buffer>> + Unpin,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
     let mut writer = destination.writer_options(&task.path, write).await?;
-    if let Err(error) = write_data(reader, &mut writer, task, progress).await {
+    if let Err(error) = write_data(data, &mut writer, progress).await {
         return abort(&mut writer, error).await;
     }
 
@@ -102,18 +139,10 @@ async fn write_object(
 }
 
 async fn write_data(
-    reader: Reader,
+    mut stream: impl Stream<Item = opendal::Result<Buffer>> + Unpin,
     writer: &mut Writer,
-    task: &ObjectTask,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
-    let size = task.metadata.content_length();
-    if size == 0 {
-        return Ok(());
-    }
-    // One stream preserves chunk order and keeps read-ahead active during writes.
-    // Drop it before aborting the writer on error, releasing pending read requests.
-    let mut stream = reader.into_stream(0..size).await?;
     while let Some(buffer) = stream.try_next().await? {
         if let Some(progress) = progress {
             progress.send_modify(|progress| progress.read_bytes += buffer.len() as u64);

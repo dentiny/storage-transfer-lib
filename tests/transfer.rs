@@ -173,6 +173,34 @@ async fn resume_accepts_an_object_created_after_the_destination_check() {
 }
 
 #[tokio::test]
+async fn small_s3_objects_use_get_metadata_without_an_extra_head_or_get() {
+    for resume in [false, true] {
+        let limits = TransferLimits::new(2, 1).unwrap().with_s3_read_metadata();
+        let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], Fault::None);
+        let engine = bucket.engine(limits);
+        let mut engine = if resume {
+            engine.with_verify_existing().unwrap()
+        } else {
+            engine
+        };
+        let summary = engine.run().await.unwrap();
+        assert_eq!(summary.copied_objects, 3);
+        assert_eq!(summary.read_bytes, (BUFFER_SIZE + 30) as u64);
+        bucket.assert_completed(1);
+        bucket.assert_source_requests(&[(1, 0), (0, 1), (1, 2)]);
+    }
+
+    let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
+    let mut engine = bucket
+        .engine(TransferLimits::new(2, 1).unwrap().with_s3_read_metadata())
+        .with_verify_existing()
+        .unwrap();
+    assert_eq!(engine.run().await.unwrap().copied_objects, 0);
+    bucket.assert_destination_unchanged();
+    bucket.assert_source_requests(&[(1, 0)]);
+}
+
+#[tokio::test]
 async fn transfers_bucket_with_shared_http_limit() {
     let sizes = [0, 17, 2048, BUFFER_SIZE + 13].repeat(2);
     for sizes in [&[][..], sizes.as_slice()] {

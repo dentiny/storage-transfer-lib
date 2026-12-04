@@ -7,19 +7,35 @@ pub(crate) async fn verify_existing(
     path: &str,
     source: &Metadata,
 ) -> Result<bool> {
-    let mismatch = |reason: &str| Error::ExistingObject {
-        path: path.to_owned(),
-        reason: reason.into(),
+    let Some(target) = existing_metadata(destination, path).await? else {
+        return Ok(false);
     };
-    let target = match destination.stat(path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(mismatch(&error.to_string())),
-    };
-    if let Some(reason) = metadata_mismatch(source, &target) {
-        return Err(mismatch(reason));
-    }
+    verify_metadata(path, source, &target)?;
     Ok(true)
+}
+
+pub(crate) async fn existing_metadata(
+    destination: &Operator,
+    path: &str,
+) -> Result<Option<Metadata>> {
+    match destination.stat(path).await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::ExistingObject {
+            path: path.to_owned(),
+            reason: error.to_string(),
+        }),
+    }
+}
+
+pub(crate) fn verify_metadata(path: &str, source: &Metadata, target: &Metadata) -> Result<()> {
+    if let Some(reason) = metadata_mismatch(source, target) {
+        return Err(Error::ExistingObject {
+            path: path.to_owned(),
+            reason: reason.into(),
+        });
+    }
+    Ok(())
 }
 
 fn metadata_mismatch(source: &Metadata, target: &Metadata) -> Option<&'static str> {

@@ -46,6 +46,7 @@ struct ObjectState {
     written: usize,
     // Number of source range GET requests served.
     reads: usize,
+    source_heads: usize,
     parts: usize,
     completed: bool,
     aborted: bool,
@@ -201,6 +202,16 @@ impl TestBucket {
         }
     }
 
+    pub fn assert_source_requests(&self, expected: &[(usize, usize)]) {
+        let state = self.state.lock().unwrap();
+        let requests: Vec<_> = state
+            .objects
+            .iter()
+            .map(|object| (object.source_heads, object.reads))
+            .collect();
+        assert_eq!(requests, expected);
+    }
+
     pub fn assert_destination_unchanged(&self) {
         let state = self.state.lock().unwrap();
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
@@ -349,6 +360,9 @@ impl TestBucket {
         response
             .headers_mut()
             .insert("content-range", content_range.to_header().parse().unwrap());
+        for (name, value) in METADATA {
+            response.headers_mut().insert(name, value.parse().unwrap());
+        }
         response
     }
 
@@ -504,7 +518,9 @@ impl HttpTransport for TestBucket {
         let response = match (request.method(), path.as_slice(), params.as_slice()) {
             (&Method::GET, ["", "source"], params) => self.list(params),
             (&Method::HEAD, ["", "source", "objects", index], []) => {
-                self.stat(index.parse().unwrap(), &request)
+                let index: usize = index.parse().unwrap();
+                self.state.lock().unwrap().objects[index].source_heads += 1;
+                self.stat(index, &request)
             }
             (&Method::GET, ["", "source", "objects", index], []) => {
                 self.read(index.parse().unwrap(), &request).await
