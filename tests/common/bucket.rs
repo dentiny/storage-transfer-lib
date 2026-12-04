@@ -31,6 +31,7 @@ pub enum Fault {
     ConcurrentRead,
     SlowWrite,
     ExistingDestination,
+    ConcurrentDestination { changed: bool },
     Throttled,
     UnavailableDestination,
     TimeoutRead,
@@ -403,6 +404,7 @@ impl TestBucket {
             object.parts += 1;
         } else {
             self.check_metadata(request);
+            self.store_concurrent_object(index, object);
             if let Some(response) = Self::collision(request, object) {
                 return response;
             }
@@ -428,6 +430,7 @@ impl TestBucket {
                 "<Error><Code>NoSuchUpload</Code></Error>",
             );
         }
+        self.store_concurrent_object(index, object);
         if let Some(response) = Self::collision(request, object) {
             return response;
         }
@@ -444,6 +447,18 @@ impl TestBucket {
     fn check_metadata(&self, request: &Request<Buffer>) {
         for (name, value) in METADATA {
             assert_eq!(request.headers()[name], value);
+        }
+    }
+
+    fn store_concurrent_object(&self, index: usize, object: &mut ObjectState) {
+        if let Fault::ConcurrentDestination { changed } = self.fault {
+            let mut bytes: Vec<u8> = (0..self.sizes[index])
+                .map(|offset| ((index + offset) % 251) as u8)
+                .collect();
+            if changed {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+            object.existing = Some(bytes);
         }
     }
 

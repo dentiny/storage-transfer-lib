@@ -1,6 +1,6 @@
 use futures_util::TryStreamExt;
 use opendal::options::{ReaderOptions, WriteOptions};
-use opendal::{Capability, Metadata, Operator, Reader, Writer};
+use opendal::{Capability, ErrorKind, Metadata, Operator, Reader, Writer};
 use tokio::sync::watch;
 
 use crate::operator::with_policies;
@@ -66,6 +66,33 @@ pub(crate) async fn copy_prepared(
             },
         )
         .await?;
+    match write_object(destination, task, write.clone(), reader, progress).await {
+        Ok(()) => Ok(CopyOutcome::Copied),
+        Err(Error::Storage(error))
+            if resume
+                && matches!(
+                    error.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                ) =>
+        {
+            // The create-only write lost a race. Verify the winner before accepting it.
+            if verify_existing(source, destination, task, &write, chunk_size).await? {
+                Ok(CopyOutcome::VerifiedExisting)
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn write_object(
+    destination: &Operator,
+    task: &ObjectTask,
+    write: WriteOptions,
+    reader: Reader,
+    progress: Option<&watch::Sender<TransferProgress>>,
+) -> Result<()> {
     let mut writer = destination.writer_options(&task.path, write).await?;
     if let Err(error) = write_data(reader, &mut writer, task, progress).await {
         return abort(&mut writer, error).await;
@@ -75,7 +102,7 @@ pub(crate) async fn copy_prepared(
     if let Err(error) = writer.close().await {
         return abort(&mut writer, error.into()).await;
     }
-    Ok(CopyOutcome::Copied)
+    Ok(())
 }
 
 async fn write_data(
@@ -101,7 +128,7 @@ async fn write_data(
     Ok(())
 }
 
-async fn abort(writer: &mut Writer, original: Error) -> Result<CopyOutcome> {
+async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     let _ = writer.abort().await;
     Err(original)
 }

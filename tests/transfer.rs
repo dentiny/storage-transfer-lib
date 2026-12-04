@@ -192,6 +192,26 @@ async fn resumes_only_after_verifying_existing_destination_contents() {
 }
 
 #[tokio::test]
+async fn resume_verifies_an_object_created_after_the_destination_check() {
+    for size in [17, BUFFER_SIZE + 13] {
+        for changed in [false, true] {
+            let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination { changed });
+            let mut engine = bucket
+                .engine(TransferLimits::new(1, 1).unwrap())
+                .with_verify_existing()
+                .unwrap();
+            let result = engine.run().await;
+            if changed {
+                assert!(matches!(result, Err(Error::ExistingObject { path, reason })
+                    if path == "objects/0" && reason.contains("contents differ")));
+            } else {
+                assert_eq!(result.unwrap().copied_objects, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn transfers_bucket_with_shared_http_limit() {
     let sizes = [0, 17, 2048, BUFFER_SIZE + 13].repeat(2);
     for sizes in [&[][..], sizes.as_slice()] {

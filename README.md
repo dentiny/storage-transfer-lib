@@ -103,8 +103,8 @@ existing object only when its size, bytes, and the metadata that would be copied
 match. Comparison uses bounded reads, so verification adds read traffic. A
 verified object has report status `verified_existing` and does not increment
 the newly copied file or byte counters. Mismatched or unverifiable objects stop
-the run. Writes still use create-only semantics, including when another writer
-creates an object after the destination check.
+the run. Writes still use create-only semantics. When a concurrent writer wins
+the create, the engine verifies that object before accepting it.
 
 ## Copy local folders
 
