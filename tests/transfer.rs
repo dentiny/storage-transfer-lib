@@ -228,6 +228,41 @@ async fn retries_both_operators() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn honors_retry_after_on_upload() {
+    for status in [
+        http::StatusCode::TOO_MANY_REQUESTS,
+        http::StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        for size in [17, BUFFER_SIZE + 13] {
+            let bucket = TestBucket::new(&[size], Fault::RetryAfter(status, Some("2")));
+            let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+            let start = tokio::time::Instant::now();
+            assert_eq!(engine.run().await.unwrap().copied_objects, 1);
+            assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+            bucket.assert_completed(1);
+            bucket.assert_failures(0, 1, 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn uses_normal_backoff_when_retry_after_is_missing_or_invalid() {
+    for header in [None, Some("invalid")] {
+        let bucket = TestBucket::new(
+            &[17],
+            Fault::RetryAfter(http::StatusCode::TOO_MANY_REQUESTS, header),
+        );
+        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+        let start = tokio::time::Instant::now();
+        assert_eq!(engine.run().await.unwrap().copied_objects, 1);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(100));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        bucket.assert_completed(1);
+        bucket.assert_failures(0, 1, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn write_failure_attempts_cleanup_and_preserves_first_error() {
     for fault in [Fault::AbortDenied, Fault::AbortHang] {
         let bucket = TestBucket::new(&[BUFFER_SIZE + 13, 17, 17, 17], fault);

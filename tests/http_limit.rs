@@ -1,5 +1,9 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use futures_util::{poll, stream};
-use http::{Request, Response};
+use http::header::RETRY_AFTER;
+use http::{Request, Response, StatusCode};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Result};
 use storage_transfer_lib::HttpConcurrencyLimitLayer;
 use tokio::sync::mpsc;
@@ -84,4 +88,45 @@ async fn body_error_and_drop_release_capacity() {
     assert!(sender.is_closed());
     let _body = client.fetch().await;
     assert!(client.calls.try_recv().is_ok());
+}
+
+struct ThrottleOnce(AtomicUsize);
+
+impl HttpTransport for ThrottleOnce {
+    async fn fetch(&self, _: Request<Buffer>) -> Result<Response<HttpBody>> {
+        let mut response = Response::builder();
+        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            response = response
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(RETRY_AFTER, "2");
+        }
+        Ok(response.body(HttpBody::new(stream::empty(), None)).unwrap())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_does_not_block_other_origins() {
+    let layer = HttpConcurrencyLimitLayer::new(1).unwrap();
+    let transport = layer.wrap(HttpTransporter::new(ThrottleOnce(AtomicUsize::new(0))));
+    let request = |uri| Request::builder().uri(uri).body(Buffer::new()).unwrap();
+    let origin = "https://throttled.example/first";
+    let response = transport.fetch(request(origin)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(response);
+
+    let mut waiting = Box::pin(transport.fetch(request("https://throttled.example/second")));
+    assert!(poll!(&mut waiting).is_pending());
+    let start = tokio::time::Instant::now();
+    let other = transport
+        .fetch(request("https://other.example/object"))
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    drop(other);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(poll!(&mut waiting).is_pending());
+    assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
+    assert!(start.elapsed() >= Duration::from_secs(2));
 }
