@@ -194,10 +194,14 @@ mod tests {
             object_write_chunk_size(chunk as u64 * 10_000 + 1, true, capability, chunk).unwrap(),
             chunk + 1,
         );
-        assert_eq!(
-            object_write_chunk_size(107_034_817_925, true, capability, chunk).unwrap(),
-            10_703_482,
-        );
+        // The OCI migration rejected both objects at the old 8 MiB × 10,000 limit.
+        for (size, expected_part_size) in
+            [(98_305_579_128, 9_830_558), (107_034_817_925, 10_703_482)]
+        {
+            let part_size = object_write_chunk_size(size, true, capability, chunk).unwrap();
+            assert_eq!(part_size, expected_part_size);
+            assert!(size.div_ceil(part_size as u64) <= super::MAX_COPY_PARTS);
+        }
         assert_eq!(
             object_write_chunk_size(107_034_817_925, false, capability, chunk).unwrap(),
             chunk,
