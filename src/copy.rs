@@ -14,7 +14,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) enum CopyOutcome {
     Copied,
-    VerifiedExisting,
+    SkippedExisting,
 }
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
@@ -51,10 +51,10 @@ pub(crate) async fn copy_prepared(
     let write_chunk_size = validate_copy(source, destination, task, chunk_size)?;
     // Listing may omit metadata that needs to be preserved on writes.
     let metadata = source.stat(&task.path).await?;
-    let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
-    if resume && verify_existing(source, destination, task, &write, chunk_size).await? {
-        return Ok(CopyOutcome::VerifiedExisting);
+    if resume && verify_existing(destination, &task.path, &metadata).await? {
+        return Ok(CopyOutcome::SkippedExisting);
     }
+    let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
     let reader = source
         .reader_options(
             &task.path,
@@ -66,7 +66,7 @@ pub(crate) async fn copy_prepared(
             },
         )
         .await?;
-    match write_object(destination, task, write.clone(), reader, progress).await {
+    match write_object(destination, task, write, reader, progress).await {
         Ok(()) => Ok(CopyOutcome::Copied),
         Err(Error::Storage(error))
             if resume
@@ -75,9 +75,9 @@ pub(crate) async fn copy_prepared(
                     ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
                 ) =>
         {
-            // The create-only write lost a race. Verify the winner before accepting it.
-            if verify_existing(source, destination, task, &write, chunk_size).await? {
-                Ok(CopyOutcome::VerifiedExisting)
+            // Check the object created by the concurrent writer.
+            if verify_existing(destination, &task.path, &metadata).await? {
+                Ok(CopyOutcome::SkippedExisting)
             } else {
                 Err(error.into())
             }

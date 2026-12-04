@@ -14,6 +14,8 @@ use tokio::sync::Notify;
 
 pub const BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const ETAG: &str = "\"test-etag\"";
+const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+const CREATION_TIMESTAMP: &str = "2015-10-20T07:28:00Z";
 const METADATA: [(&str, &str); 5] = [
     ("content-type", "application/octet-stream"),
     ("content-encoding", "identity"),
@@ -31,12 +33,30 @@ pub enum Fault {
     ConcurrentRead,
     SlowWrite,
     ExistingDestination,
+    NoSourceEtag,
     ConcurrentDestination { changed: bool },
     Throttled,
     UnavailableDestination,
     TimeoutRead,
     AbortHang,
     AbortDenied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExistingObject {
+    pub etag: Option<&'static str>,
+    pub last_modified: &'static str,
+    pub creation_timestamp: &'static str,
+}
+
+impl Default for ExistingObject {
+    fn default() -> Self {
+        Self {
+            etag: Some(ETAG),
+            last_modified: LAST_MODIFIED,
+            creation_timestamp: CREATION_TIMESTAMP,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -48,8 +68,7 @@ struct ObjectState {
     parts: usize,
     completed: bool,
     aborted: bool,
-    // Existing bytes used to verify create-only writes; None means the destination is absent.
-    existing: Option<Vec<u8>>,
+    existing: Option<ExistingObject>,
 }
 
 struct State {
@@ -82,7 +101,7 @@ impl TestBucket {
                     .iter()
                     .map(|_| ObjectState {
                         existing: matches!(fault, Fault::ExistingDestination)
-                            .then(|| b"original destination data".to_vec()),
+                            .then(ExistingObject::default),
                         ..ObjectState::default()
                     })
                     .collect(),
@@ -103,14 +122,15 @@ impl TestBucket {
         }
     }
 
-    pub fn with_existing_object(self, bytes: Vec<u8>) -> Self {
-        self.state.lock().unwrap().objects[0].existing = Some(bytes);
+    pub fn with_existing_object(self, object: ExistingObject) -> Self {
+        self.state.lock().unwrap().objects[0].existing = Some(object);
         self
     }
 
-    pub fn assert_existing_object(&self, expected: &[u8]) {
+    pub fn assert_existing_object_was_skipped(&self, expected: ExistingObject) {
         let state = self.state.lock().unwrap();
-        assert_eq!(state.objects[0].existing.as_deref(), Some(expected));
+        assert_eq!(state.objects[0].existing, Some(expected));
+        assert_eq!(state.objects[0].reads, 0);
         assert_eq!(state.objects[0].written, 0);
         assert_eq!(state.objects[0].parts, 0);
         assert!(!state.objects[0].completed);
@@ -216,10 +236,7 @@ impl TestBucket {
     pub fn assert_destination_unchanged(&self) {
         let state = self.state.lock().unwrap();
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
-            assert_eq!(
-                object.existing.as_deref(),
-                Some(b"original destination data".as_slice())
-            );
+            assert_eq!(object.existing, Some(ExistingObject::default()));
             assert!(!object.completed);
             assert_eq!(object.aborted, size > self.chunk_size);
         }
@@ -317,6 +334,15 @@ impl TestBucket {
         for (name, value) in METADATA {
             response.headers_mut().insert(name, value.parse().unwrap());
         }
+        let headers = response.headers_mut();
+        headers.insert("last-modified", LAST_MODIFIED.parse().unwrap());
+        headers.insert(
+            "x-amz-meta-creation-timestamp",
+            CREATION_TIMESTAMP.parse().unwrap(),
+        );
+        if matches!(self.fault, Fault::NoSourceEtag) {
+            headers.remove("etag");
+        }
         response
     }
 
@@ -364,26 +390,6 @@ impl TestBucket {
         response
     }
 
-    fn read_destination(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
-        assert_eq!(request.headers()["if-match"], ETAG);
-        let state = self.state.lock().unwrap();
-        let original = state.objects[index].existing.as_ref().unwrap();
-        let range: BytesRange = request.headers()["range"]
-            .to_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let range = range.to_content_range(original.len()).unwrap();
-        let exact = BytesContentRange::default()
-            .with_range(range.start as u64, (range.end - 1) as u64)
-            .with_size(original.len() as u64);
-        let mut response = Self::response(StatusCode::PARTIAL_CONTENT, original[range].to_vec());
-        response
-            .headers_mut()
-            .insert("content-range", exact.to_header().parse().unwrap());
-        response
-    }
-
     fn write(
         &self,
         index: usize,
@@ -404,7 +410,7 @@ impl TestBucket {
             object.parts += 1;
         } else {
             self.check_metadata(request);
-            self.store_concurrent_object(index, object);
+            self.store_concurrent_object(object);
             if let Some(response) = Self::collision(request, object) {
                 return response;
             }
@@ -430,7 +436,7 @@ impl TestBucket {
                 "<Error><Code>NoSuchUpload</Code></Error>",
             );
         }
-        self.store_concurrent_object(index, object);
+        self.store_concurrent_object(object);
         if let Some(response) = Self::collision(request, object) {
             return response;
         }
@@ -450,15 +456,12 @@ impl TestBucket {
         }
     }
 
-    fn store_concurrent_object(&self, index: usize, object: &mut ObjectState) {
+    fn store_concurrent_object(&self, object: &mut ObjectState) {
         if let Fault::ConcurrentDestination { changed } = self.fault {
-            let mut bytes: Vec<u8> = (0..self.sizes[index])
-                .map(|offset| ((index + offset) % 251) as u8)
-                .collect();
-            if changed {
-                *bytes.last_mut().unwrap() ^= 1;
-            }
-            object.existing = Some(bytes);
+            object.existing = Some(ExistingObject {
+                etag: Some(if changed { r#""other-etag""# } else { ETAG }),
+                ..ExistingObject::default()
+            });
         }
     }
 
@@ -544,18 +547,23 @@ impl HttpTransport for TestBucket {
             (&Method::HEAD, ["", "destination", "objects", index], []) => {
                 let index = index.parse::<usize>().unwrap();
                 let state = self.state.lock().unwrap();
-                if let Some(bytes) = state.objects[index].existing.as_ref() {
+                if let Some(object) = state.objects[index].existing {
                     let mut response = self.stat(index, &request);
-                    response
-                        .headers_mut()
-                        .insert("content-length", bytes.len().into());
+                    let headers = response.headers_mut();
+                    if let Some(etag) = object.etag {
+                        headers.insert("etag", etag.parse().unwrap());
+                    } else {
+                        headers.remove("etag");
+                    }
+                    headers.insert("last-modified", object.last_modified.parse().unwrap());
+                    headers.insert(
+                        "x-amz-meta-creation-timestamp",
+                        object.creation_timestamp.parse().unwrap(),
+                    );
                     response
                 } else {
                     Self::response(StatusCode::NOT_FOUND, "")
                 }
-            }
-            (&Method::GET, ["", "destination", "objects", index], []) => {
-                self.read_destination(index.parse().unwrap(), &request)
             }
             (&Method::PUT, ["", "destination", "objects", index], []) => {
                 self.write(index.parse().unwrap(), &request, None)

@@ -92,18 +92,15 @@ impl TransferEngine {
         self
     }
 
-    /// Check existing destination objects byte-for-byte before accepting them.
-    /// The default is to reject existing objects. Writes remain create-only.
-    /// Verified objects are reported separately from newly copied objects.
+    /// Resume by checking existing destination object metadata. If either ETag
+    /// is unavailable, skip the existing object. Writes remain create-only.
     ///
     /// # Errors
-    /// The destination must support stat and ETag-conditional reads.
+    /// The destination must support stat.
     pub fn with_verify_existing(mut self) -> Result<Self> {
-        let capability = self.destination.info().capability();
-        if !capability.stat || !capability.read || !capability.read_with_if_match {
+        if !self.destination.info().capability().stat {
             return Err(Error::Unsupported(
-                "verifying existing objects requires destination stat and ETag-conditional reads"
-                    .into(),
+                "checking existing objects requires destination stat".into(),
             ));
         }
         self.resume = true;

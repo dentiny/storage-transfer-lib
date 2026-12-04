@@ -59,7 +59,7 @@ impl Report {
             bytes: task.metadata.content_length(),
             status: match result {
                 Ok(CopyOutcome::Copied) => "copied",
-                Ok(CopyOutcome::VerifiedExisting) => "verified_existing",
+                Ok(CopyOutcome::SkippedExisting) => "skipped_existing",
                 Err(_) => "failed",
             },
             error: result.as_ref().err().map(ToString::to_string),
