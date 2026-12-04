@@ -32,6 +32,7 @@ pub enum Fault {
     SlowWrite,
     ExistingDestination,
     Throttled,
+    MultipartThrottled,
     UnavailableDestination,
     TimeoutRead,
     AbortHang,
@@ -357,6 +358,13 @@ impl TestBucket {
         part: Option<usize>,
     ) -> Response<Buffer> {
         let mut state = self.state.lock().unwrap();
+        if matches!(self.fault, Fault::MultipartThrottled)
+            && part.is_some()
+            && state.failed_writes < 4
+        {
+            state.failed_writes += 1;
+            return Self::response(StatusCode::TOO_MANY_REQUESTS, "");
+        }
         if matches!(self.fault, Fault::UnavailableDestination)
             || matches!(self.fault, Fault::Throttled) && state.failed_writes == 0
         {

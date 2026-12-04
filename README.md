@@ -145,9 +145,9 @@ Each group implements `Default`; override only the groups and fields you need:
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
 | `timeout.io` | 30 seconds | Timeout for each I/O attempt, such as reading, writing, closing, or aborting |
-| `retry.max_retries` | 2 | Additional attempts after the first attempt; `0` disables retries |
-| `retry.delay` | 100 milliseconds | Initial exponential retry delay |
-| `retry.max_delay` | 1 second | Maximum retry delay |
+| `retry.max_retries` | 8 | Additional attempts after the first attempt; `0` disables retries |
+| `retry.delay` | 500 milliseconds | Initial exponential backoff interval and upper bound on added jitter |
+| `retry.max_delay` | 15 seconds | Maximum exponential backoff interval before jitter |
 
 Set queue capacity and HTTP concurrency with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
 
@@ -187,7 +187,9 @@ engine raises only the write part size enough to stay within 10,000 parts. Reads
 keep the configured chunk size. The destination's part and object size limits
 still apply.
 
-The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
+The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. An exponential backoff with random jitter spreads retries from concurrent workers. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
+
+For HTTP 429 and 503, the engine also honors a valid `Retry-After` header (delay in seconds or an HTTP date). The affected storage client waits until the indicated time without holding an HTTP slot. The configured retry and timeout policies still apply.
 
 For large files, enable concurrent reads and read-ahead through `TransferConfig`:
 

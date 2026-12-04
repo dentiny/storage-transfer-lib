@@ -1,19 +1,30 @@
+use std::time::Duration;
+
 use futures_util::{poll, stream};
-use http::{Request, Response};
+use http::header::RETRY_AFTER;
+use http::{Request, Response, StatusCode};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Result};
 use storage_transfer_lib::HttpConcurrencyLimitLayer;
 use tokio::sync::mpsc;
 
 type BodySender = mpsc::UnboundedSender<Result<Buffer>>;
 
-struct TestTransport(mpsc::UnboundedSender<BodySender>);
+struct TestTransport {
+    calls: mpsc::UnboundedSender<BodySender>,
+    status: StatusCode,
+    retry_after: Option<&'static str>,
+}
 
 impl HttpTransport for TestTransport {
     async fn fetch(&self, _: Request<Buffer>) -> Result<Response<HttpBody>> {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.0.send(tx).unwrap();
+        self.calls.send(tx).unwrap();
         let body = HttpBody::new(stream::poll_fn(move |cx| rx.poll_recv(cx)), None);
-        Ok(Response::new(body))
+        let mut response = Response::builder().status(self.status);
+        if let Some(retry_after) = self.retry_after {
+            response = response.header(RETRY_AFTER, retry_after);
+        }
+        Ok(response.body(body).unwrap())
     }
 }
 
@@ -24,9 +35,22 @@ struct TestClient {
 
 impl TestClient {
     fn new(layer: &HttpConcurrencyLimitLayer) -> Self {
+        Self::with_response(layer, StatusCode::OK, None)
+    }
+
+    fn with_response(
+        layer: &HttpConcurrencyLimitLayer,
+        status: StatusCode,
+        retry_after: Option<&'static str>,
+    ) -> Self {
         let (tx, calls) = mpsc::unbounded_channel();
+        let transport = TestTransport {
+            calls: tx,
+            status,
+            retry_after,
+        };
         Self {
-            transport: layer.wrap(HttpTransporter::new(TestTransport(tx))),
+            transport: layer.wrap(HttpTransporter::new(transport)),
             calls,
         }
     }
@@ -84,4 +108,30 @@ async fn body_error_and_drop_release_capacity() {
     assert!(sender.is_closed());
     let _body = client.fetch().await;
     assert!(client.calls.try_recv().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_delays_only_the_throttled_client() {
+    let cases = [
+        (StatusCode::TOO_MANY_REQUESTS, Some("2"), 2),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("2"), 2),
+        (StatusCode::TOO_MANY_REQUESTS, None, 0),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("invalid"), 0),
+        (StatusCode::OK, Some("2"), 0),
+    ];
+    for (status, header, seconds) in cases {
+        let layer = HttpConcurrencyLimitLayer::new(1).unwrap();
+        let client = TestClient::with_response(&layer, status, header);
+        drop(client.fetch().await);
+
+        let start = tokio::time::Instant::now();
+        let mut next = Box::pin(client.fetch());
+        if seconds > 0 {
+            assert!(poll!(&mut next).is_pending());
+            let other = TestClient::new(&layer);
+            assert!(poll!(Box::pin(other.fetch())).is_ready());
+        }
+        drop(next.await);
+        assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+    }
 }

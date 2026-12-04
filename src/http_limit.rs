@@ -1,12 +1,15 @@
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
 
 use futures_util::Stream;
-use http::{Request, Response};
+use http::header::RETRY_AFTER;
+use http::{HeaderValue, Request, Response, StatusCode};
 use opendal::raw::{Layer, Servicer};
 use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, sleep_until};
 
 use crate::Result;
 use crate::config::validate_limit;
@@ -37,6 +40,7 @@ impl HttpConcurrencyLimitLayer {
             inner,
             semaphore: self.semaphore.clone(),
             stats: self.stats.clone(),
+            retry_at: Mutex::new(None),
         })
     }
 }
@@ -51,21 +55,35 @@ struct LimitedTransport {
     inner: HttpTransporter,
     semaphore: Arc<Semaphore>,
     stats: Option<Stats>,
+    retry_at: Mutex<Option<Instant>>,
 }
 
 impl HttpTransport for LimitedTransport {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("private semaphore is never closed");
+        let permit = loop {
+            let permit = self
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("private semaphore is never closed");
+            let retry_at = *self.retry_at.lock().expect("retry-after lock poisoned");
+            let Some(deadline) = retry_at.filter(|deadline| *deadline > Instant::now()) else {
+                break permit;
+            };
+            // Do not occupy a shared HTTP slot while this client waits.
+            drop(permit);
+            sleep_until(deadline).await;
+        };
         let activity = self
             .stats
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.ongoing_http_requests));
         let response = self.inner.fetch(request).await?;
+        if let Some(deadline) = retry_after_deadline(&response) {
+            let mut retry_at = self.retry_at.lock().expect("retry-after lock poisoned");
+            *retry_at = (*retry_at).max(Some(deadline));
+        }
         let (parts, body) = response.into_parts();
         let body = body.map_inner(|stream| {
             Box::new(PermitStream {
@@ -76,6 +94,26 @@ impl HttpTransport for LimitedTransport {
         });
         Ok(Response::from_parts(parts, body))
     }
+}
+
+fn retry_after_deadline(response: &Response<HttpBody>) -> Option<Instant> {
+    let status = response.status();
+    if status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+
+    let value = response.headers().get(RETRY_AFTER)?;
+    let delay = retry_after_delay(value, SystemTime::now())?;
+    Instant::now().checked_add(delay)
+}
+
+fn retry_after_delay(value: &HeaderValue, now: SystemTime) -> Option<Duration> {
+    let value = value.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok().map(Duration::from_secs);
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
 }
 
 // Field order ensures cancellation drops the underlying body before releasing
@@ -104,5 +142,22 @@ where
             this.permit.take();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_accepts_http_dates() {
+        let now = httpdate::parse_http_date("Fri, 31 Dec 1999 23:59:55 GMT").unwrap();
+        let future = HeaderValue::from_static("Fri, 31 Dec 1999 23:59:59 GMT");
+        let expired = HeaderValue::from_static("Fri, 31 Dec 1999 23:59:50 GMT");
+        assert_eq!(
+            retry_after_delay(&future, now),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(retry_after_delay(&expired, now), Some(Duration::ZERO));
     }
 }
