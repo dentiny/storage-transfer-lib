@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use opendal::raw::normalize_path;
-use opendal::{Capability, EntryMode, Operator};
+use opendal::{Capability, EntryMode, ErrorKind, Operator};
 
 use crate::config::validate_limit;
 use crate::{Error, ObjectTask, Result, TransferConfig};
@@ -53,6 +53,21 @@ pub(crate) fn validate_copy(
         destination.info().capability(),
         config.chunk_size,
     )
+}
+
+pub(crate) fn validate_source_size(
+    expected_size: u64,
+    actual_size: u64,
+    has_data: bool,
+) -> Result<()> {
+    if (expected_size > 0 && !has_data) || actual_size != expected_size {
+        return Err(opendal::Error::new(
+            ErrorKind::ConditionNotMatch,
+            "source size changed before copying",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_transfer(

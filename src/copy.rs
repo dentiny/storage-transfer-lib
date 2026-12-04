@@ -4,7 +4,7 @@ use opendal::{Buffer, Capability, ErrorKind, Metadata, Operator, Writer};
 use tokio::sync::watch;
 
 use crate::operator::with_policies;
-use crate::validation::{validate_config, validate_copy};
+use crate::validation::{validate_config, validate_copy, validate_source_size};
 use crate::verify::{existing_metadata, verify_existing, verify_metadata};
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
@@ -70,13 +70,7 @@ pub(crate) async fn copy_prepared(
         Some(metadata) => metadata.clone(),
         None => source.stat(&task.path).await?,
     };
-    if (size > 0 && first.is_none()) || metadata.content_length() != size {
-        return Err(opendal::Error::new(
-            ErrorKind::ConditionNotMatch,
-            "source size changed before copying",
-        )
-        .into());
-    }
+    validate_source_size(size, metadata.content_length(), first.is_some())?;
     let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
     let data = stream::iter(first.map(Ok)).chain(stream);
     match write_object(destination, task, write, data, progress).await {
