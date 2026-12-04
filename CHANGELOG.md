@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.5
+
+- Honor HTTP `Retry-After` on 429 and 503 responses, including delay seconds and HTTP dates. (#38)
+- Use jittered exponential backoff for transient failures, with eight retries by default. (#35)
+- Choose write part sizes based on the object size and a configurable part-count limit that defaults to 10,000 for every backend. (#36, #40)
+
 ## 0.3.4
 
 - Prefer newly discovered directories during traversal to reduce directory backlog on wide trees. (#32)
