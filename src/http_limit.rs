@@ -80,13 +80,7 @@ impl HttpTransport for LimitedTransport {
             .as_ref()
             .map(|stats| stats.track(|stats| &mut stats.ongoing_http_requests));
         let response = self.inner.fetch(request).await?;
-        if matches!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) && let Some(value) = response.headers().get(RETRY_AFTER)
-            && let Some(delay) = retry_after_delay(value, SystemTime::now())
-            && let Some(deadline) = Instant::now().checked_add(delay)
-        {
+        if let Some(deadline) = retry_after_deadline(&response) {
             let mut retry_at = self.retry_at.lock().expect("retry-after lock poisoned");
             *retry_at = (*retry_at).max(Some(deadline));
         }
@@ -100,6 +94,17 @@ impl HttpTransport for LimitedTransport {
         });
         Ok(Response::from_parts(parts, body))
     }
+}
+
+fn retry_after_deadline(response: &Response<HttpBody>) -> Option<Instant> {
+    let status = response.status();
+    if status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+
+    let value = response.headers().get(RETRY_AFTER)?;
+    let delay = retry_after_delay(value, SystemTime::now())?;
+    Instant::now().checked_add(delay)
 }
 
 fn retry_after_delay(value: &HeaderValue, now: SystemTime) -> Option<Duration> {
