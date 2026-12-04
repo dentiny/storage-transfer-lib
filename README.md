@@ -140,6 +140,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
 | `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
 | `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
+| `limits.max_retry_duration()` | Disabled | Elapsed deadline for each storage call, including the first attempt, retries, and backoff |
 | `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
@@ -150,6 +151,28 @@ Each group implements `Default`; override only the groups and fields you need:
 | `retry.max_delay` | 1 second | Maximum retry delay |
 
 Set queue capacity and HTTP concurrency with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
+
+Set a retry budget independently of per-attempt timeouts. This deadline applies
+to each storage call, such as a listing page or multipart write, and gives any
+required cleanup its own deadline.
+
+```rust
+use std::time::Duration;
+use storage_transfer_lib::{RetryConfig, TimeoutConfig, TransferConfig, TransferLimits};
+
+let config = TransferConfig {
+    limits: TransferLimits::default().with_max_retry_duration(Duration::from_secs(90))?,
+    timeout: TimeoutConfig {
+        operation: Duration::from_secs(20),
+        io: Duration::from_secs(30),
+    },
+    retry: RetryConfig {
+        max_retries: 5,
+        ..RetryConfig::default()
+    },
+    ..TransferConfig::default()
+};
+```
 
 Directory traversal follows the same pattern as
 [storage-deletion-lib](https://github.com/dentiny/storage-deletion-lib): each
@@ -185,7 +208,9 @@ Set `chunk_size` in bytes. It must be positive and within the destination’s
 streaming write limits (5 MiB to 5 GiB for S3). S3 objects must fit within 10,000
 chunks.
 
-The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
+The engine installs timeout and retry policies on both operators. HTTP capacity
+is held through the response body and released before retry backoff. Worker count
+is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
 For large files, enable concurrent reads and read-ahead through `TransferConfig`:
 

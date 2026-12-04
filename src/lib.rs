@@ -8,6 +8,7 @@ mod lister;
 mod operator;
 mod producer;
 mod report;
+mod retry_budget;
 mod stats;
 mod validation;
 mod worker;

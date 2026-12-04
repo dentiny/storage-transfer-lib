@@ -24,6 +24,7 @@ pub struct TransferLimits {
     max_ongoing_http_requests: NonZeroUsize,
     list_concurrency: NonZeroUsize,
     flat_s3_listing: bool,
+    max_retry_duration: Option<Duration>,
 }
 
 impl TransferLimits {
@@ -36,6 +37,7 @@ impl TransferLimits {
             )?,
             list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
             flat_s3_listing: false,
+            max_retry_duration: None,
         })
     }
 
@@ -63,6 +65,27 @@ impl TransferLimits {
 
     pub(crate) fn flat_s3_listing(self) -> bool {
         self.flat_s3_listing
+    }
+
+    /// Set an elapsed deadline per storage operation, including attempts and backoff.
+    ///
+    /// This is independent of the per-attempt operation and I/O timeouts and
+    /// the retry count in [`TransferConfig`]. The deadline is disabled by default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the duration is zero or cannot be used as a deadline.
+    pub fn with_max_retry_duration(mut self, duration: Duration) -> Result<Self> {
+        if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+            return Err(Error::InvalidConfig("max_retry_duration"));
+        }
+        self.max_retry_duration = Some(duration);
+        Ok(self)
+    }
+
+    /// The optional elapsed retry deadline per storage operation.
+    pub fn max_retry_duration(self) -> Option<Duration> {
+        self.max_retry_duration
     }
 
     pub fn max_queued_objects(self) -> usize {
