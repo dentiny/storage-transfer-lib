@@ -182,10 +182,10 @@ For an S3 source with many small prefixes, `limits.with_flat_s3_listing()`
 selects a delimiter-free listing. This can reduce LIST requests and uses one
 sequential pagination chain for the source. File copies remain concurrent.
 
-For non-empty S3 objects, the transfer uses metadata from the payload GET
-response to populate the destination's supported headers. A source stat supplies
-metadata for empty objects, existing objects that need resume verification, or
-reads that return no metadata.
+The transfer uses metadata supplied by the source reader to populate the
+destination's supported headers. For example, S3 supplies this metadata with
+the payload GET. A source stat supplies metadata for empty objects, existing
+objects that need resume verification, or reads that return no metadata.
 
 Directory discovery uses a separate, unbounded pending-path queue so it cannot
 deadlock behind the bounded file queue or occupied task slots. Memory includes

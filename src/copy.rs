@@ -46,21 +46,11 @@ pub(crate) async fn copy_prepared(
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    let metadata = if source.info().scheme() == "s3" && size > 0 {
-        if resume && let Some(target) = existing_metadata(destination, &task.path).await? {
-            let source_metadata = source.stat(&task.path).await?;
-            verify_metadata(&task.path, &source_metadata, &target)?;
-            return Ok(CopyOutcome::SkippedExisting);
-        }
-        None
-    } else {
-        // Listing lacks headers such as Content-Type and user metadata.
+    if resume && let Some(target) = existing_metadata(destination, &task.path).await? {
         let metadata = source.stat(&task.path).await?;
-        if resume && verify_existing(destination, &task.path, &metadata).await? {
-            return Ok(CopyOutcome::SkippedExisting);
-        }
-        Some(metadata)
-    };
+        verify_metadata(&task.path, &metadata, &target)?;
+        return Ok(CopyOutcome::SkippedExisting);
+    }
     let reader = source
         .reader_options(
             &task.path,
@@ -72,27 +62,21 @@ pub(crate) async fn copy_prepared(
             },
         )
         .await?;
-    // Poll the same bounded stream used for copying so the first GET can also
-    // supply metadata. Keep that first buffer for the write.
+    // Keep the first buffer for the write. The reader reports metadata when
+    // the backend supplied it along with the data.
     let mut stream = reader.clone().into_stream(0..size).await?;
-    let (metadata, first) = match metadata {
-        Some(metadata) => (metadata, None),
-        None => {
-            let first = stream.try_next().await?;
-            let metadata = match reader.metadata() {
-                Some(metadata) => metadata.clone(),
-                None => source.stat(&task.path).await?,
-            };
-            if first.is_none() || metadata.content_length() != size {
-                return Err(opendal::Error::new(
-                    ErrorKind::ConditionNotMatch,
-                    "source size changed before copying",
-                )
-                .into());
-            }
-            (metadata, first)
-        }
+    let first = stream.try_next().await?;
+    let metadata = match reader.metadata() {
+        Some(metadata) => metadata.clone(),
+        None => source.stat(&task.path).await?,
     };
+    if (size > 0 && first.is_none()) || metadata.content_length() != size {
+        return Err(opendal::Error::new(
+            ErrorKind::ConditionNotMatch,
+            "source size changed before copying",
+        )
+        .into());
+    }
     let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
     let data = stream::iter(first.map(Ok)).chain(stream);
     match write_object(destination, task, write, data, progress).await {
