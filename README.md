@@ -141,6 +141,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
 | `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
 | `chunk_size` | 8 MiB | Read chunk size and base write chunk size in bytes |
+| `limits.max_parts()` | 10,000 | Maximum number of write parts per object |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
@@ -182,10 +183,10 @@ as copying. Dropping the producer future or its receiver, or encountering a
 listing error, cancels outstanding directory tasks.
 
 Set `chunk_size` in bytes. It must be positive and within the destination’s
-streaming write limits (5 MiB to 5 GiB for S3). For a large S3 object, the
-engine raises only the write part size enough to stay within 10,000 parts. Reads
-keep the configured chunk size. The destination's part and object size limits
-still apply.
+streaming write limits (5 MiB to 5 GiB for S3). The engine increases write
+part sizes as needed to stay within the configured part count. Set a custom
+count with `TransferLimits::with_max_parts` using a value supported by the
+destination. Reads use the configured chunk size.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. An exponential backoff with random jitter spreads retries from concurrent workers. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 

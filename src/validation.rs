@@ -1,7 +1,9 @@
+use std::num::NonZeroU64;
+
 use opendal::raw::normalize_path;
 use opendal::{Capability, EntryMode, Operator};
 
-use crate::config::{MAX_COPY_PARTS, validate_limit};
+use crate::config::validate_limit;
 use crate::{Error, ObjectTask, Result, TransferConfig};
 
 // Reject ancestors and out-of-directory entries before scheduling more work.
@@ -41,16 +43,15 @@ pub(crate) fn validate_copy(
     source: &Operator,
     destination: &Operator,
     task: &ObjectTask,
-    chunk_size: usize,
+    config: &TransferConfig,
 ) -> Result<usize> {
     validate_object(task)?;
-    validate_operators(source, destination, chunk_size)?;
-    let destination = destination.info();
+    validate_operators(source, destination, config.chunk_size)?;
     object_write_chunk_size(
         task.metadata.content_length(),
-        destination.scheme() == "s3",
-        destination.capability(),
-        chunk_size,
+        config.limits.max_parts(),
+        destination.info().capability(),
+        config.chunk_size,
     )
 }
 
@@ -110,15 +111,11 @@ fn validate_writer(write: Capability, chunk_size: usize) -> Result<()> {
 
 fn object_write_chunk_size(
     size: u64,
-    s3: bool,
+    max_parts: NonZeroU64,
     write: Capability,
     chunk_size: usize,
 ) -> Result<usize> {
-    let part_size = if s3 {
-        (chunk_size as u64).max(size.div_ceil(MAX_COPY_PARTS))
-    } else {
-        chunk_size as u64
-    };
+    let part_size = (chunk_size as u64).max(size.div_ceil(max_parts.get()));
     if let Some(max_size) = write.write_total_max_size
         && size > max_size as u64
     {
@@ -169,13 +166,15 @@ pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::object_write_chunk_size;
-    use crate::Error;
-    use opendal::Capability;
+    use opendal::{Capability, MetadataBuilder, Operator, services::Fs};
+
+    use super::{object_write_chunk_size, validate_copy};
+    use crate::{Error, ObjectTask, TransferConfig, TransferLimits};
 
     #[test]
-    fn sizes_large_s3_parts_without_increasing_other_chunk_sizes() {
+    fn sizes_large_parts_with_the_default_limit() {
         let chunk = 8 * 1024 * 1024;
+        let max_parts = TransferLimits::default().max_parts();
         let capability = Capability {
             write_multi_max_size: Some(64 * 1024 * 1024),
             ..Capability::default()
@@ -188,25 +187,44 @@ mod tests {
             (107_034_817_925, 2 * chunk, 2 * chunk),
         ] {
             assert_eq!(
-                object_write_chunk_size(size, true, capability, configured).unwrap(),
+                object_write_chunk_size(size, max_parts, capability, configured).unwrap(),
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn uses_the_configured_part_limit_for_local_destinations() {
+        let directory = tempfile::tempdir().unwrap();
+        let operator =
+            Operator::new(Fs::default().root(directory.path().to_str().unwrap())).unwrap();
+        let task = ObjectTask {
+            path: "object".into(),
+            metadata: MetadataBuilder::file(10).build(),
+        };
+        let limits = TransferLimits::default();
+        assert!(limits.with_max_parts(0).is_err());
+        let config = TransferConfig {
+            chunk_size: 2,
+            limits: limits.with_max_parts(3).unwrap(),
+            ..TransferConfig::default()
+        };
         assert_eq!(
-            object_write_chunk_size(107_034_817_925, false, capability, chunk).unwrap(),
-            chunk,
+            validate_copy(&operator, &operator, &task, &config).unwrap(),
+            4
         );
     }
 
     #[test]
     fn still_rejects_objects_beyond_destination_limits() {
         let chunk = 8 * 1024 * 1024;
+        let max_parts = TransferLimits::default().max_parts();
         let capability = Capability {
             write_multi_max_size: Some(chunk),
             ..Capability::default()
         };
         assert!(matches!(
-            object_write_chunk_size(chunk as u64 * 10_000 + 1, true, capability, chunk),
+            object_write_chunk_size(chunk as u64 * 10_000 + 1, max_parts, capability, chunk),
             Err(Error::Unsupported(_)),
         ));
         let capability = Capability {
@@ -214,7 +232,7 @@ mod tests {
             ..capability
         };
         assert!(matches!(
-            object_write_chunk_size((2 * chunk + 1) as u64, true, capability, chunk),
+            object_write_chunk_size((2 * chunk + 1) as u64, max_parts, capability, chunk),
             Err(Error::Unsupported(_)),
         ));
     }

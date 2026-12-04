@@ -6,8 +6,7 @@ use tokio::sync::watch;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
 use crate::{
-    Error, HttpConcurrencyLimitLayer, ObjectTask, ReadConfig, Result, TransferConfig,
-    TransferProgress,
+    Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
@@ -23,8 +22,7 @@ pub async fn copy_object(
         &with_policies(source.clone().layer(layer.clone()), config),
         &with_policies(destination.clone().layer(layer), config),
         task,
-        config.read,
-        config.chunk_size,
+        config,
         None,
     )
     .await
@@ -34,20 +32,19 @@ pub(crate) async fn copy_prepared(
     source: &Operator,
     destination: &Operator,
     task: &ObjectTask,
-    read: ReadConfig,
-    chunk_size: usize,
+    config: &TransferConfig,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
-    let write_chunk_size = validate_copy(source, destination, task, chunk_size)?;
+    let write_chunk_size = validate_copy(source, destination, task, config)?;
     // Listing may omit metadata that needs to be preserved on writes.
     let metadata = source.stat(&task.path).await?;
     let reader = source
         .reader_options(
             &task.path,
             ReaderOptions {
-                chunk: Some(chunk_size),
-                concurrent: read.concurrency,
-                prefetch: read.prefetch,
+                chunk: Some(config.chunk_size),
+                concurrent: config.read.concurrency,
+                prefetch: config.read.prefetch,
                 ..Default::default()
             },
         )
