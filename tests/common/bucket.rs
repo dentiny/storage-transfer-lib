@@ -31,6 +31,7 @@ pub enum Fault {
     ConcurrentRead,
     SlowWrite,
     ExistingDestination,
+    ConcurrentDestination,
     Throttled,
     UnavailableDestination,
     TimeoutRead,
@@ -370,7 +371,7 @@ impl TestBucket {
             object.parts += 1;
         } else {
             self.check_metadata(request);
-            if let Some(response) = Self::collision(request, object) {
+            if let Some(response) = self.collision(request, object) {
                 return response;
             }
             object.completed = true;
@@ -395,7 +396,7 @@ impl TestBucket {
                 "<Error><Code>NoSuchUpload</Code></Error>",
             );
         }
-        if let Some(response) = Self::collision(request, object) {
+        if let Some(response) = self.collision(request, object) {
             return response;
         }
         assert_eq!(object.written, self.sizes[index]);
@@ -414,8 +415,15 @@ impl TestBucket {
         }
     }
 
-    fn collision(request: &Request<Buffer>, object: &ObjectState) -> Option<Response<Buffer>> {
+    fn collision(
+        &self,
+        request: &Request<Buffer>,
+        object: &mut ObjectState,
+    ) -> Option<Response<Buffer>> {
         assert_eq!(request.headers()["if-none-match"], "*");
+        if matches!(self.fault, Fault::ConcurrentDestination) {
+            object.existing = Some(b"original destination data");
+        }
         (object.existing.is_some() || object.completed).then(|| {
             Self::response(
                 StatusCode::PRECONDITION_FAILED,
@@ -492,6 +500,14 @@ impl HttpTransport for TestBucket {
             }
             (&Method::GET, ["", "source", "objects", index], []) => {
                 self.read(index.parse().unwrap(), &request).await
+            }
+            (&Method::HEAD, ["", "destination", "objects", index], []) => {
+                let index: usize = index.parse().unwrap();
+                if self.state.lock().unwrap().objects[index].existing.is_some() {
+                    self.stat(index, &request)
+                } else {
+                    Self::response(StatusCode::NOT_FOUND, "")
+                }
             }
             (&Method::PUT, ["", "destination", "objects", index], []) => {
                 self.write(index.parse().unwrap(), &request, None)

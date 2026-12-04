@@ -160,6 +160,19 @@ async fn existing_destination_is_not_overwritten() {
 }
 
 #[tokio::test]
+async fn resume_accepts_an_object_created_after_the_destination_check() {
+    for size in [17, BUFFER_SIZE + 13] {
+        let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 1).unwrap())
+            .with_verify_existing()
+            .unwrap();
+        assert_eq!(engine.run().await.unwrap().copied_objects, 0);
+        bucket.assert_destination_unchanged();
+    }
+}
+
+#[tokio::test]
 async fn transfers_bucket_with_shared_http_limit() {
     let sizes = [0, 17, 2048, BUFFER_SIZE + 13].repeat(2);
     for sizes in [&[][..], sizes.as_slice()] {

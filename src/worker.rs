@@ -3,7 +3,7 @@ use std::sync::Arc;
 use opendal::Operator;
 use tokio::sync::{Mutex, mpsc, watch};
 
-use crate::copy::copy_prepared;
+use crate::copy::{CopyOutcome, copy_prepared};
 use crate::report::Report;
 use crate::stats::Stats;
 
@@ -20,6 +20,7 @@ pub(crate) struct CopyWorker {
     pub stats: Stats,
     pub report: Option<Report>,
     pub tolerate_errors: bool,
+    pub resume: bool,
 }
 
 impl CopyWorker {
@@ -37,10 +38,11 @@ impl CopyWorker {
                 &task,
                 self.read,
                 self.chunk_size,
+                self.resume,
                 Some(&self.progress),
             )
             .await;
-            if result.is_ok() {
+            if matches!(result, Ok(CopyOutcome::Copied)) {
                 self.progress.send_modify(|progress| {
                     progress.copied_objects += 1;
                     progress.copied_bytes += task.metadata.content_length();
