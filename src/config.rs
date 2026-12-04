@@ -7,10 +7,10 @@ use crate::{Error, Result};
 
 const DEFAULT_MAX_QUEUED_OBJECTS: usize = 1024;
 const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 64;
-pub(crate) const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
 pub(crate) const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const DEFAULT_MAX_RETRIES: usize = 2;
-pub(crate) const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(100);
+pub(crate) const DEFAULT_MAX_RETRIES: usize = 8;
+pub(crate) const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 const MAX_LIST_PAGE_SIZE: usize = 1000;
 const DEFAULT_LIST_CONCURRENCY: usize = 128;

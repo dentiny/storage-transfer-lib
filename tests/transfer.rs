@@ -228,6 +228,16 @@ async fn retries_both_operators() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retries_sustained_multipart_throttling() {
+    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::MultipartThrottled);
+    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 1);
+    bucket.assert_completed(1);
+    bucket.assert_failures(0, 4, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn write_failure_attempts_cleanup_and_preserves_first_error() {
     for fault in [Fault::AbortDenied, Fault::AbortHang] {
         let bucket = TestBucket::new(&[BUFFER_SIZE + 13, 17, 17, 17], fault);
@@ -240,7 +250,7 @@ async fn write_failure_attempts_cleanup_and_preserves_first_error() {
             0,
             0,
             if matches!(fault, Fault::AbortHang) {
-                3
+                TransferConfig::default().retry.max_retries + 1
             } else {
                 1
             },
@@ -265,11 +275,11 @@ async fn reports_completed_and_incomplete_objects() {
             Fault::None => assert_eq!(result.unwrap().copied_objects, 1),
             Fault::UnavailableDestination => {
                 assert!(matches!(result, Err(Error::Storage(_))));
-                bucket.assert_failures(0, 3, 0);
+                bucket.assert_failures(0, TransferConfig::default().retry.max_retries + 1, 0);
             }
             Fault::TimeoutRead => {
                 assert!(matches!(result, Err(Error::Storage(_))));
-                bucket.assert_failures(3, 0, 0);
+                bucket.assert_failures(TransferConfig::default().retry.max_retries + 1, 0, 0);
             }
             _ => unreachable!(),
         }
