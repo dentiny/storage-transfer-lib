@@ -208,9 +208,7 @@ Set `chunk_size` in bytes. It must be positive and within the destination’s
 streaming write limits (5 MiB to 5 GiB for S3). S3 objects must fit within 10,000
 chunks.
 
-The engine installs timeout and retry policies on both operators. HTTP capacity
-is held through the response body and released before retry backoff. Worker count
-is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
+The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
 For large files, enable concurrent reads and read-ahead through `TransferConfig`:
 

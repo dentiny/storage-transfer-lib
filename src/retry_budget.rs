@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use opendal::raw::oio::{Read, ReadStream};
 use opendal::raw::{
-    Layer, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat, OpWrite,
-    RpCreateDir, RpPresign, RpRead, RpRename, RpRestore, RpStat, Service, ServiceInfo, Servicer,
-    oio,
+    Layer, OpCompose, OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpRestore, OpStat,
+    OpWrite, RpCreateDir, RpPresign, RpRead, RpRename, RpRestore, RpStat, Service, ServiceInfo,
+    Servicer, oio,
 };
 use opendal::{
     Buffer, BytesRange, Capability, Error, ErrorKind, Metadata, OperationContext, Result,
@@ -137,6 +137,15 @@ impl Service for BudgetService {
         args: OpCopy,
     ) -> Result<Self::Copier> {
         self.inner.copy(ctx, from, to, args)
+    }
+
+    fn compose(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpCompose,
+    ) -> Result<Self::Composer> {
+        self.inner.compose(ctx, path, args)
     }
 
     async fn rename(

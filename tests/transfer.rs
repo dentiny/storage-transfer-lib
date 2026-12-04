@@ -228,96 +228,6 @@ async fn retries_both_operators() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retry_duration_bounds_attempts_and_backoff() {
-    use std::time::Duration;
-
-    use storage_transfer_lib::RetryConfig;
-
-    for (budget, max_retries, attempts) in [(150, 10, 2), (60_000, 1, 2), (60_000, 0, 1)] {
-        let bucket = TestBucket::new(&[17], Fault::UnavailableDestination);
-        let mut engine = bucket.engine_with_config(TransferConfig {
-            limits: TransferLimits::new(1, 1)
-                .unwrap()
-                .with_max_retry_duration(Duration::from_millis(budget))
-                .unwrap(),
-            retry: RetryConfig {
-                max_retries,
-                ..RetryConfig::default()
-            },
-            ..TransferConfig::default()
-        });
-        assert!(matches!(engine.run().await, Err(Error::Storage(_))));
-        bucket.assert_failures(0, attempts, 0);
-        bucket.assert_stopped();
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn retry_duration_leaves_multipart_writer_available_for_abort() {
-    use std::time::Duration;
-
-    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::SlowWrite);
-    let mut engine = bucket.engine_with_config(TransferConfig {
-        limits: TransferLimits::new(1, 1)
-            .unwrap()
-            .with_max_retry_duration(Duration::from_secs(1))
-            .unwrap(),
-        ..TransferConfig::default()
-    });
-    assert!(matches!(
-        engine.run().await,
-        Err(Error::Storage(error)) if error.to_string().contains("retry duration exhausted")
-    ));
-    bucket.assert_failures(0, 0, 1);
-    bucket.assert_stopped();
-}
-
-#[tokio::test(start_paused = true)]
-async fn retry_duration_keeps_the_configured_per_io_timeout() {
-    use std::time::Duration;
-
-    use storage_transfer_lib::{RetryConfig, TimeoutConfig};
-
-    let bucket = TestBucket::new(&[17], Fault::TimeoutRead);
-    let mut engine = bucket.engine_with_config(TransferConfig {
-        limits: TransferLimits::new(1, 1)
-            .unwrap()
-            .with_max_retry_duration(Duration::from_secs(4))
-            .unwrap(),
-        timeout: TimeoutConfig {
-            io: Duration::from_secs(1),
-            ..TimeoutConfig::default()
-        },
-        retry: RetryConfig {
-            max_retries: 1,
-            ..RetryConfig::default()
-        },
-        ..TransferConfig::default()
-    });
-    let start = tokio::time::Instant::now();
-    assert!(matches!(engine.run().await, Err(Error::Storage(_))));
-    assert_eq!(start.elapsed(), Duration::from_millis(2_100));
-    bucket.assert_failures(2, 0, 0);
-    bucket.assert_stopped();
-}
-
-#[tokio::test(start_paused = true)]
-async fn retry_duration_preserves_successful_retries() {
-    use std::time::Duration;
-
-    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::Throttled);
-    let mut engine = bucket.engine(
-        TransferLimits::new(1, 1)
-            .unwrap()
-            .with_max_retry_duration(Duration::from_secs(30))
-            .unwrap(),
-    );
-    assert_eq!(engine.run().await.unwrap().copied_objects, 1);
-    bucket.assert_failures(1, 1, 0);
-    bucket.assert_completed(1);
-}
-
-#[tokio::test(start_paused = true)]
 async fn write_failure_attempts_cleanup_and_preserves_first_error() {
     for fault in [Fault::AbortDenied, Fault::AbortHang] {
         let bucket = TestBucket::new(&[BUFFER_SIZE + 13, 17, 17, 17], fault);
@@ -490,4 +400,94 @@ async fn rejects_invalid_chunk_sizes_and_excess_parts_before_io() {
         copy_object(&source, &destination, &task, &config).await,
         Err(Error::Unsupported(_))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_duration_bounds_attempts_and_backoff() {
+    use std::time::Duration;
+
+    use storage_transfer_lib::RetryConfig;
+
+    for (budget, max_retries, attempts) in [(150, 10, 2), (60_000, 1, 2), (60_000, 0, 1)] {
+        let bucket = TestBucket::new(&[17], Fault::UnavailableDestination);
+        let mut engine = bucket.engine_with_config(TransferConfig {
+            limits: TransferLimits::new(1, 1)
+                .unwrap()
+                .with_max_retry_duration(Duration::from_millis(budget))
+                .unwrap(),
+            retry: RetryConfig {
+                max_retries,
+                ..RetryConfig::default()
+            },
+            ..TransferConfig::default()
+        });
+        assert!(matches!(engine.run().await, Err(Error::Storage(_))));
+        bucket.assert_failures(0, attempts, 0);
+        bucket.assert_stopped();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_duration_leaves_multipart_writer_available_for_abort() {
+    use std::time::Duration;
+
+    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::SlowWrite);
+    let mut engine = bucket.engine_with_config(TransferConfig {
+        limits: TransferLimits::new(1, 1)
+            .unwrap()
+            .with_max_retry_duration(Duration::from_secs(1))
+            .unwrap(),
+        ..TransferConfig::default()
+    });
+    assert!(matches!(
+        engine.run().await,
+        Err(Error::Storage(error)) if error.to_string().contains("retry duration exhausted")
+    ));
+    bucket.assert_failures(0, 0, 1);
+    bucket.assert_stopped();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_duration_keeps_the_configured_per_io_timeout() {
+    use std::time::Duration;
+
+    use storage_transfer_lib::{RetryConfig, TimeoutConfig};
+
+    let bucket = TestBucket::new(&[17], Fault::TimeoutRead);
+    let mut engine = bucket.engine_with_config(TransferConfig {
+        limits: TransferLimits::new(1, 1)
+            .unwrap()
+            .with_max_retry_duration(Duration::from_secs(4))
+            .unwrap(),
+        timeout: TimeoutConfig {
+            io: Duration::from_secs(1),
+            ..TimeoutConfig::default()
+        },
+        retry: RetryConfig {
+            max_retries: 1,
+            ..RetryConfig::default()
+        },
+        ..TransferConfig::default()
+    });
+    let start = tokio::time::Instant::now();
+    assert!(matches!(engine.run().await, Err(Error::Storage(_))));
+    assert_eq!(start.elapsed(), Duration::from_millis(2_100));
+    bucket.assert_failures(2, 0, 0);
+    bucket.assert_stopped();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_duration_preserves_successful_retries() {
+    use std::time::Duration;
+
+    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::Throttled);
+    let mut engine = bucket.engine(
+        TransferLimits::new(1, 1)
+            .unwrap()
+            .with_max_retry_duration(Duration::from_secs(30))
+            .unwrap(),
+    );
+    assert_eq!(engine.run().await.unwrap().copied_objects, 1);
+    bucket.assert_failures(1, 1, 0);
+    bucket.assert_completed(1);
 }
