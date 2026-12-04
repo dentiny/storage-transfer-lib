@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.7
+
+- Reuse source reader metadata to avoid a separate HEAD on non-empty S3 objects. Sources that do not return metadata with data still use stat. (#43)
+
 ## 0.3.6
 
 - Add opt-in resume verification with `TransferEngine::with_verify_existing()`. Report existing objects accepted by the metadata check as `skipped_existing` and keep create-only writes for new objects. (#37)
