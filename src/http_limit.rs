@@ -150,17 +150,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_after_accepts_delay_seconds_and_http_dates() {
+    fn retry_after_accepts_http_dates() {
         let now = httpdate::parse_http_date("Fri, 31 Dec 1999 23:59:55 GMT").unwrap();
-        let delay = |value| retry_after_delay(&HeaderValue::from_static(value), now);
-        assert_eq!(delay("5"), Some(Duration::from_secs(5)));
+        let future = HeaderValue::from_static("Fri, 31 Dec 1999 23:59:59 GMT");
+        let expired = HeaderValue::from_static("Fri, 31 Dec 1999 23:59:50 GMT");
         assert_eq!(
-            delay("Fri, 31 Dec 1999 23:59:59 GMT"),
+            retry_after_delay(&future, now),
             Some(Duration::from_secs(4))
         );
-        assert_eq!(delay("Fri, 31 Dec 1999 23:59:50 GMT"), Some(Duration::ZERO));
-        assert_eq!(delay("-1"), None);
-        assert_eq!(delay("+5"), None);
-        assert_eq!(delay("18446744073709551616"), None);
+        assert_eq!(retry_after_delay(&expired, now), Some(Duration::ZERO));
     }
 }

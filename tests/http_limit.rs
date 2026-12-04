@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{poll, stream};
@@ -10,14 +9,22 @@ use tokio::sync::mpsc;
 
 type BodySender = mpsc::UnboundedSender<Result<Buffer>>;
 
-struct TestTransport(mpsc::UnboundedSender<BodySender>);
+struct TestTransport {
+    calls: mpsc::UnboundedSender<BodySender>,
+    status: StatusCode,
+    retry_after: Option<&'static str>,
+}
 
 impl HttpTransport for TestTransport {
     async fn fetch(&self, _: Request<Buffer>) -> Result<Response<HttpBody>> {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.0.send(tx).unwrap();
+        self.calls.send(tx).unwrap();
         let body = HttpBody::new(stream::poll_fn(move |cx| rx.poll_recv(cx)), None);
-        Ok(Response::new(body))
+        let mut response = Response::builder().status(self.status);
+        if let Some(retry_after) = self.retry_after {
+            response = response.header(RETRY_AFTER, retry_after);
+        }
+        Ok(response.body(body).unwrap())
     }
 }
 
@@ -28,9 +35,22 @@ struct TestClient {
 
 impl TestClient {
     fn new(layer: &HttpConcurrencyLimitLayer) -> Self {
+        Self::with_response(layer, StatusCode::OK, None)
+    }
+
+    fn with_response(
+        layer: &HttpConcurrencyLimitLayer,
+        status: StatusCode,
+        retry_after: Option<&'static str>,
+    ) -> Self {
         let (tx, calls) = mpsc::unbounded_channel();
+        let transport = TestTransport {
+            calls: tx,
+            status,
+            retry_after,
+        };
         Self {
-            transport: layer.wrap(HttpTransporter::new(TestTransport(tx))),
+            transport: layer.wrap(HttpTransporter::new(transport)),
             calls,
         }
     }
@@ -90,47 +110,28 @@ async fn body_error_and_drop_release_capacity() {
     assert!(client.calls.try_recv().is_ok());
 }
 
-struct ThrottleOnce(AtomicUsize);
-
-impl HttpTransport for ThrottleOnce {
-    async fn fetch(&self, _: Request<Buffer>) -> Result<Response<HttpBody>> {
-        let mut response = Response::builder();
-        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-            response = response
-                .status(StatusCode::TOO_MANY_REQUESTS)
-                .header(RETRY_AFTER, "2");
-        }
-        Ok(response.body(HttpBody::new(stream::empty(), None)).unwrap())
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn retry_after_does_not_block_the_other_client() {
-    let layer = HttpConcurrencyLimitLayer::new(1).unwrap();
-    let inner = HttpTransporter::new(ThrottleOnce(AtomicUsize::new(0)));
-    let transport = layer.wrap(inner.clone());
-    let other_client = layer.wrap(inner);
-    let request = |uri| Request::builder().uri(uri).body(Buffer::new()).unwrap();
-    let response = transport
-        .fetch(request("https://throttled.example/first"))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    drop(response);
+async fn retry_after_delays_only_the_throttled_client() {
+    let cases = [
+        (StatusCode::TOO_MANY_REQUESTS, Some("2"), 2),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("2"), 2),
+        (StatusCode::TOO_MANY_REQUESTS, None, 0),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("invalid"), 0),
+        (StatusCode::OK, Some("2"), 0),
+    ];
+    for (status, header, seconds) in cases {
+        let layer = HttpConcurrencyLimitLayer::new(1).unwrap();
+        let client = TestClient::with_response(&layer, status, header);
+        drop(client.fetch().await);
 
-    let mut waiting = Box::pin(transport.fetch(request("https://throttled.example/second")));
-    assert!(poll!(&mut waiting).is_pending());
-    let start = tokio::time::Instant::now();
-    let other = other_client
-        .fetch(request("https://other.example/object"))
-        .await
-        .unwrap();
-    assert_eq!(other.status(), StatusCode::OK);
-    assert_eq!(start.elapsed(), Duration::ZERO);
-    drop(other);
-
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(poll!(&mut waiting).is_pending());
-    assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
-    assert!(start.elapsed() >= Duration::from_secs(2));
+        let start = tokio::time::Instant::now();
+        let mut next = Box::pin(client.fetch());
+        if seconds > 0 {
+            assert!(poll!(&mut next).is_pending());
+            let other = TestClient::new(&layer);
+            assert!(poll!(Box::pin(other.fetch())).is_ready());
+        }
+        drop(next.await);
+        assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+    }
 }

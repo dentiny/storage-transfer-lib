@@ -32,7 +32,6 @@ pub enum Fault {
     SlowWrite,
     ExistingDestination,
     Throttled,
-    RetryAfter(StatusCode, Option<&'static str>),
     UnavailableDestination,
     TimeoutRead,
     AbortHang,
@@ -358,18 +357,6 @@ impl TestBucket {
         part: Option<usize>,
     ) -> Response<Buffer> {
         let mut state = self.state.lock().unwrap();
-        if let Fault::RetryAfter(status, header) = self.fault
-            && state.failed_writes == 0
-        {
-            state.failed_writes += 1;
-            let mut response = Self::response(status, "");
-            if let Some(value) = header {
-                response
-                    .headers_mut()
-                    .insert(http::header::RETRY_AFTER, value.parse().unwrap());
-            }
-            return response;
-        }
         if matches!(self.fault, Fault::UnavailableDestination)
             || matches!(self.fault, Fault::Throttled) && state.failed_writes == 0
         {
