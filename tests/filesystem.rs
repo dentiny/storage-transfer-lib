@@ -116,32 +116,6 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
     }
 }
 
-#[tokio::test]
-async fn resume_skips_existing_files_without_etags() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = local(&directory.path().join("input"));
-    let destination = local(&directory.path().join("output"));
-    source.write("exists", "source").await.unwrap();
-    source.write("missing", "new").await.unwrap();
-    destination.write("exists", "original").await.unwrap();
-    let report = directory.path().join("resume.jsonl");
-    let mut engine =
-        TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
-            .unwrap()
-            .with_verify_existing()
-            .unwrap();
-    let progress = engine.run_with_report(&report).await.unwrap();
-    assert_eq!(progress.copied_objects, 1);
-    assert_eq!(progress.copied_bytes, 3);
-    assert_eq!(
-        destination.read("exists").await.unwrap().to_vec(),
-        b"original"
-    );
-    assert_eq!(destination.read("missing").await.unwrap().to_vec(), b"new");
-    let records = tokio::fs::read_to_string(report).await.unwrap();
-    assert!(records.contains("\"status\":\"skipped_existing\""));
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn tolerates_and_reports_dangling_links_only_when_enabled() {

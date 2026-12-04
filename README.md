@@ -97,16 +97,6 @@ the configured timeout and retry policy; cleanup errors are ignored. Dropping
 the transfer future or terminating the process cannot guarantee cleanup of
 unfinished multipart uploads.
 
-For opt-in resume, use `engine.with_verify_existing()?`. If either side has
-no ETag, skip the existing destination object. Otherwise the ETags must match,
-and when both modification times are available the destination must be at
-least as recent as the source. Creation timestamps are compared when both
-objects expose the `creation-timestamp` user metadata field. This mode uses
-stat without reading object bodies. Skipped objects are reported as
-`skipped_existing` and excluded from copied-object and copied-byte totals.
-Writes remain create-only. The same check applies if a concurrent writer
-creates the object before the conditional write finishes.
-
 ## Copy local folders
 
 For local-only applications, set `default-features = false` on both this library

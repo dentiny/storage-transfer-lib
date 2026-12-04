@@ -6,7 +6,6 @@ use tokio::sync::Semaphore;
 pub enum Error {
     InvalidLimit { field: &'static str, value: usize },
     InvalidRoot,
-    ExistingObject { path: String, reason: String },
     InvalidConfig(&'static str),
     UnsupportedEntry(String),
     Storage(opendal::Error),
@@ -42,9 +41,6 @@ impl fmt::Display for Error {
                 )
             }
             Self::InvalidConfig(field) => write!(f, "invalid transfer configuration: {field}"),
-            Self::ExistingObject { path, reason } => {
-                write!(f, "could not verify existing object {path}: {reason}")
-            }
             Self::InvalidRoot => write!(f, "operators must be rooted at the bucket root (/)"),
             Self::UnsupportedEntry(path) => write!(f, "unknown entry type: {path}"),
             Self::Storage(error) => write!(f, "storage operation failed: {error}"),

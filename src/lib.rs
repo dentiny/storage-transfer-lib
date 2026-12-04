@@ -10,7 +10,6 @@ mod producer;
 mod report;
 mod stats;
 mod validation;
-mod verify;
 mod worker;
 
 pub use common::{ObjectTask, TransferProgress};
