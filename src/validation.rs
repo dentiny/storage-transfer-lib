@@ -114,31 +114,25 @@ fn object_write_chunk_size(
     write: Capability,
     chunk_size: usize,
 ) -> Result<usize> {
-    let maximum_part_size = write.write_multi_max_size.unwrap_or(usize::MAX) as u64;
-    let multipart_limit = if s3 {
-        maximum_part_size.saturating_mul(MAX_COPY_PARTS)
+    let part_size = if s3 {
+        (chunk_size as u64).max(size.div_ceil(MAX_COPY_PARTS))
     } else {
-        u64::MAX
+        chunk_size as u64
     };
-    let max_size = multipart_limit.min(
-        write
-            .write_total_max_size
-            .map(|size| size as u64)
-            .unwrap_or(u64::MAX),
-    );
-    if size > max_size {
+    if let Some(max_size) = write.write_total_max_size
+        && size > max_size as u64
+    {
         return Err(Error::Unsupported(format!(
             "object size {size} exceeds the supported maximum {max_size}"
         )));
     }
-    if s3 {
-        // OpenDAL does not expose a part-count capability. Enlarge only the
-        // write buffer as needed, leaving the configured read-ahead budget intact.
-        let required_part_size = size.div_ceil(MAX_COPY_PARTS) as usize;
-        Ok(chunk_size.max(required_part_size))
-    } else {
-        Ok(chunk_size)
+    let max_part_size = write.write_multi_max_size.unwrap_or(usize::MAX) as u64;
+    if part_size > max_part_size {
+        return Err(Error::Unsupported(format!(
+            "write part size {part_size} exceeds the supported maximum {max_part_size}"
+        )));
     }
+    Ok(part_size as usize)
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
@@ -186,21 +180,17 @@ mod tests {
             write_multi_max_size: Some(64 * 1024 * 1024),
             ..Capability::default()
         };
-        assert_eq!(
-            object_write_chunk_size(chunk as u64 * 10_000, true, capability, chunk).unwrap(),
-            chunk,
-        );
-        assert_eq!(
-            object_write_chunk_size(chunk as u64 * 10_000 + 1, true, capability, chunk).unwrap(),
-            chunk + 1,
-        );
-        // The OCI migration rejected both objects at the old 8 MiB × 10,000 limit.
-        for (size, expected_part_size) in
-            [(98_305_579_128, 9_830_558), (107_034_817_925, 10_703_482)]
-        {
-            let part_size = object_write_chunk_size(size, true, capability, chunk).unwrap();
-            assert_eq!(part_size, expected_part_size);
-            assert!(size.div_ceil(part_size as u64) <= super::MAX_COPY_PARTS);
+        for (size, configured, expected) in [
+            (chunk as u64 * 10_000, chunk, chunk),
+            (chunk as u64 * 10_000 + 1, chunk, chunk + 1),
+            (98_305_579_128, chunk, 9_830_558),
+            (107_034_817_925, chunk, 10_703_482),
+            (107_034_817_925, 2 * chunk, 2 * chunk),
+        ] {
+            assert_eq!(
+                object_write_chunk_size(size, true, capability, configured).unwrap(),
+                expected,
+            );
         }
         assert_eq!(
             object_write_chunk_size(107_034_817_925, false, capability, chunk).unwrap(),
