@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -6,8 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::Stream;
 use http::header::RETRY_AFTER;
-use http::uri::{Authority, Scheme};
-use http::{HeaderValue, Request, Response, StatusCode, Uri};
+use http::{HeaderValue, Request, Response, StatusCode};
 use opendal::raw::{Layer, Servicer};
 use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -21,7 +19,6 @@ use crate::stats::{Activity, Stats};
 pub struct HttpConcurrencyLimitLayer {
     semaphore: Arc<Semaphore>,
     stats: Option<Stats>,
-    retry_after: Arc<Mutex<HashMap<(Scheme, Authority), Instant>>>,
 }
 
 impl HttpConcurrencyLimitLayer {
@@ -30,7 +27,6 @@ impl HttpConcurrencyLimitLayer {
         Ok(Self {
             semaphore: Arc::new(Semaphore::new(limit)),
             stats: None,
-            retry_after: Arc::default(),
         })
     }
 
@@ -44,7 +40,7 @@ impl HttpConcurrencyLimitLayer {
             inner,
             semaphore: self.semaphore.clone(),
             stats: self.stats.clone(),
-            retry_after: self.retry_after.clone(),
+            retry_at: Mutex::new(None),
         })
     }
 }
@@ -59,12 +55,11 @@ struct LimitedTransport {
     inner: HttpTransporter,
     semaphore: Arc<Semaphore>,
     stats: Option<Stats>,
-    retry_after: Arc<Mutex<HashMap<(Scheme, Authority), Instant>>>,
+    retry_at: Mutex<Option<Instant>>,
 }
 
 impl HttpTransport for LimitedTransport {
     async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        let origin = http_origin(request.uri());
         let permit = loop {
             let permit = self
                 .semaphore
@@ -72,19 +67,11 @@ impl HttpTransport for LimitedTransport {
                 .acquire_owned()
                 .await
                 .expect("private semaphore is never closed");
-            let deadline = origin.as_ref().and_then(|origin| {
-                let mut deadlines = self.retry_after.lock().expect("retry-after lock poisoned");
-                let deadline = *deadlines.get(origin)?;
-                if deadline <= Instant::now() {
-                    deadlines.remove(origin);
-                    return None;
-                }
-                Some(deadline)
-            });
-            let Some(deadline) = deadline else {
+            let retry_at = *self.retry_at.lock().expect("retry-after lock poisoned");
+            let Some(deadline) = retry_at.filter(|deadline| *deadline > Instant::now()) else {
                 break permit;
             };
-            // Recheck after admission in case another response extended the cooldown.
+            // Do not occupy a shared HTTP slot while this client waits.
             drop(permit);
             sleep_until(deadline).await;
         };
@@ -96,16 +83,12 @@ impl HttpTransport for LimitedTransport {
         if matches!(
             response.status(),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) && let Some(origin) = origin
-            && let Some(value) = response.headers().get(RETRY_AFTER)
+        ) && let Some(value) = response.headers().get(RETRY_AFTER)
             && let Some(delay) = retry_after_delay(value, SystemTime::now())
             && let Some(deadline) = Instant::now().checked_add(delay)
         {
-            let mut deadlines = self.retry_after.lock().expect("retry-after lock poisoned");
-            deadlines
-                .entry(origin)
-                .and_modify(|existing| *existing = (*existing).max(deadline))
-                .or_insert(deadline);
+            let mut retry_at = self.retry_at.lock().expect("retry-after lock poisoned");
+            *retry_at = (*retry_at).max(Some(deadline));
         }
         let (parts, body) = response.into_parts();
         let body = body.map_inner(|stream| {
@@ -117,10 +100,6 @@ impl HttpTransport for LimitedTransport {
         });
         Ok(Response::from_parts(parts, body))
     }
-}
-
-fn http_origin(uri: &Uri) -> Option<(Scheme, Authority)> {
-    Some((uri.scheme()?.clone(), uri.authority()?.clone()))
 }
 
 fn retry_after_delay(value: &HeaderValue, now: SystemTime) -> Option<Duration> {

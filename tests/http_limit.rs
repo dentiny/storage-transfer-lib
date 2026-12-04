@@ -105,19 +105,23 @@ impl HttpTransport for ThrottleOnce {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retry_after_does_not_block_other_origins() {
+async fn retry_after_does_not_block_the_other_client() {
     let layer = HttpConcurrencyLimitLayer::new(1).unwrap();
-    let transport = layer.wrap(HttpTransporter::new(ThrottleOnce(AtomicUsize::new(0))));
+    let inner = HttpTransporter::new(ThrottleOnce(AtomicUsize::new(0)));
+    let transport = layer.wrap(inner.clone());
+    let other_client = layer.wrap(inner);
     let request = |uri| Request::builder().uri(uri).body(Buffer::new()).unwrap();
-    let origin = "https://throttled.example/first";
-    let response = transport.fetch(request(origin)).await.unwrap();
+    let response = transport
+        .fetch(request("https://throttled.example/first"))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(response);
 
     let mut waiting = Box::pin(transport.fetch(request("https://throttled.example/second")));
     assert!(poll!(&mut waiting).is_pending());
     let start = tokio::time::Instant::now();
-    let other = transport
+    let other = other_client
         .fetch(request("https://other.example/object"))
         .await
         .unwrap();
