@@ -16,7 +16,6 @@ const MAX_LIST_PAGE_SIZE: usize = 1000;
 const DEFAULT_LIST_CONCURRENCY: usize = 128;
 const MAX_COPY_WORKERS: usize = 32;
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_COPY_PARTS: u64 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferLimits {
