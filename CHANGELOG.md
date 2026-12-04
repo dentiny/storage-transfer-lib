@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.6
+
+- Add opt-in resume verification with `TransferEngine::with_verify_existing()`. Report existing objects accepted by the metadata check as `skipped_existing` and keep create-only writes for new objects. (#37)
+
 ## 0.3.5
 
 - Honor HTTP `Retry-After` on 429 and 503 responses, including delay seconds and HTTP dates. (#38)

@@ -1,13 +1,19 @@
 use futures_util::TryStreamExt;
 use opendal::options::{ReaderOptions, WriteOptions};
-use opendal::{Capability, Metadata, Operator, Reader, Writer};
+use opendal::{Capability, ErrorKind, Metadata, Operator, Reader, Writer};
 use tokio::sync::watch;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy};
+use crate::verify::verify_existing;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
+
+pub(crate) enum CopyOutcome {
+    Copied,
+    SkippedExisting,
+}
 
 // Apply a shared HTTP limiter and retry/timeout policies to this copy.
 pub async fn copy_object(
@@ -23,9 +29,11 @@ pub async fn copy_object(
         &with_policies(destination.clone().layer(layer), config),
         task,
         config,
+        false,
         None,
     )
     .await
+    .map(|_| ())
 }
 
 pub(crate) async fn copy_prepared(
@@ -33,11 +41,16 @@ pub(crate) async fn copy_prepared(
     destination: &Operator,
     task: &ObjectTask,
     config: &TransferConfig,
+    resume: bool,
     progress: Option<&watch::Sender<TransferProgress>>,
-) -> Result<()> {
+) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     // Listing may omit metadata that needs to be preserved on writes.
     let metadata = source.stat(&task.path).await?;
+    if resume && verify_existing(destination, &task.path, &metadata).await? {
+        return Ok(CopyOutcome::SkippedExisting);
+    }
+    let write = write_options(&metadata, destination.info().capability(), write_chunk_size);
     let reader = source
         .reader_options(
             &task.path,
@@ -49,12 +62,34 @@ pub(crate) async fn copy_prepared(
             },
         )
         .await?;
-    let mut writer = destination
-        .writer_options(
-            &task.path,
-            write_options(&metadata, destination.info().capability(), write_chunk_size),
-        )
-        .await?;
+    match write_object(destination, task, write, reader, progress).await {
+        Ok(()) => Ok(CopyOutcome::Copied),
+        Err(Error::Storage(error))
+            if resume
+                && matches!(
+                    error.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                ) =>
+        {
+            // Check the object created by the concurrent writer.
+            if verify_existing(destination, &task.path, &metadata).await? {
+                Ok(CopyOutcome::SkippedExisting)
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn write_object(
+    destination: &Operator,
+    task: &ObjectTask,
+    write: WriteOptions,
+    reader: Reader,
+    progress: Option<&watch::Sender<TransferProgress>>,
+) -> Result<()> {
+    let mut writer = destination.writer_options(&task.path, write).await?;
     if let Err(error) = write_data(reader, &mut writer, task, progress).await {
         return abort(&mut writer, error).await;
     }
