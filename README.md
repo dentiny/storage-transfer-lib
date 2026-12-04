@@ -140,7 +140,6 @@ Each group implements `Default`; override only the groups and fields you need:
 | `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
 | `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
 | `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
-| `limits.max_retry_duration()` | Disabled | Elapsed deadline for each storage call, including the first attempt, retries, and backoff |
 | `chunk_size` | 8 MiB | Chunk size in bytes shared by reads and writes |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
@@ -152,9 +151,9 @@ Each group implements `Default`; override only the groups and fields you need:
 
 Set queue capacity and HTTP concurrency with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
 
-Set a retry budget independently of per-attempt timeouts. This deadline applies
-to each storage call, such as a listing page or multipart write, and gives any
-required cleanup its own deadline.
+Set an optional retry budget independently of per-attempt timeouts. It covers
+the first attempt, retries, and backoff for each storage call, such as a listing
+page or multipart write. Cleanup gets its own deadline.
 
 ```rust
 use std::time::Duration;
