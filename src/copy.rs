@@ -11,7 +11,6 @@ use crate::{
     TransferProgress,
 };
 
-#[derive(Clone, Copy)]
 pub(crate) enum CopyOutcome {
     Copied,
     SkippedExisting,

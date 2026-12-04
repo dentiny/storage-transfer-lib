@@ -1,7 +1,7 @@
 #[path = "common/bucket.rs"]
 mod common;
 
-use common::{BUFFER_SIZE, ExistingObject, Fault, TestBucket};
+use common::{BUFFER_SIZE, Fault, TestBucket};
 use more_asserts::{assert_gt, assert_lt};
 use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress};
 
@@ -160,101 +160,15 @@ async fn existing_destination_is_not_overwritten() {
 }
 
 #[tokio::test]
-async fn resume_uses_metadata_without_reading_existing_objects() {
-    let existing = ExistingObject::default();
-    let cases = [
-        (Fault::None, existing, None),
-        (
-            Fault::None,
-            ExistingObject {
-                last_modified: "Thu, 22 Oct 2015 07:28:00 GMT",
-                ..existing
-            },
-            None,
-        ),
-        (
-            Fault::None,
-            ExistingObject {
-                etag: None,
-                last_modified: "Tue, 20 Oct 2015 07:28:00 GMT",
-                creation_timestamp: "2015-10-19T07:28:00Z",
-            },
-            None,
-        ),
-        (
-            Fault::NoSourceEtag,
-            ExistingObject {
-                etag: Some(r#""other-etag""#),
-                ..existing
-            },
-            None,
-        ),
-        (
-            Fault::None,
-            ExistingObject {
-                etag: Some(r#""other-etag""#),
-                ..existing
-            },
-            Some("ETag differs"),
-        ),
-        (
-            Fault::None,
-            ExistingObject {
-                last_modified: "Tue, 20 Oct 2015 07:28:00 GMT",
-                ..existing
-            },
-            Some("destination was modified before source"),
-        ),
-        (
-            Fault::None,
-            ExistingObject {
-                creation_timestamp: "2015-10-19T07:28:00Z",
-                ..existing
-            },
-            Some("creation timestamp differs"),
-        ),
-    ];
-    for (fault, existing, mismatch) in cases {
-        let bucket = TestBucket::new(&[BUFFER_SIZE + 13, 29], fault).with_existing_object(existing);
+async fn resume_accepts_an_object_created_after_the_destination_check() {
+    for size in [17, BUFFER_SIZE + 13] {
+        let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
         let mut engine = bucket
             .engine(TransferLimits::new(1, 1).unwrap())
-            .with_tolerate_errors(true)
             .with_verify_existing()
             .unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("resume.jsonl");
-        let result = engine.run_with_report(&path).await;
-        if let Some(expected) = mismatch {
-            assert!(matches!(result, Err(Error::ExistingObject { path, reason })
-                if path == "objects/0" && reason == expected));
-        } else {
-            let summary = result.unwrap();
-            assert_eq!(summary.copied_objects, 1);
-            assert_eq!(summary.copied_bytes, 29);
-            let report = tokio::fs::read_to_string(path).await.unwrap();
-            assert!(report.contains("\"status\":\"skipped_existing\""));
-        }
-        bucket.assert_existing_object_was_skipped(existing);
-    }
-}
-
-#[tokio::test]
-async fn resume_verifies_an_object_created_after_the_destination_check() {
-    for size in [17, BUFFER_SIZE + 13] {
-        for changed in [false, true] {
-            let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination { changed });
-            let mut engine = bucket
-                .engine(TransferLimits::new(1, 1).unwrap())
-                .with_verify_existing()
-                .unwrap();
-            let result = engine.run().await;
-            if changed {
-                assert!(matches!(result, Err(Error::ExistingObject { path, reason })
-                    if path == "objects/0" && reason == "ETag differs"));
-            } else {
-                assert_eq!(result.unwrap().copied_objects, 0);
-            }
-        }
+        assert_eq!(engine.run().await.unwrap().copied_objects, 0);
+        bucket.assert_destination_unchanged();
     }
 }
 

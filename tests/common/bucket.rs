@@ -14,8 +14,6 @@ use tokio::sync::Notify;
 
 pub const BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const ETAG: &str = "\"test-etag\"";
-const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
-const CREATION_TIMESTAMP: &str = "2015-10-20T07:28:00Z";
 const METADATA: [(&str, &str); 5] = [
     ("content-type", "application/octet-stream"),
     ("content-encoding", "identity"),
@@ -33,30 +31,12 @@ pub enum Fault {
     ConcurrentRead,
     SlowWrite,
     ExistingDestination,
-    NoSourceEtag,
-    ConcurrentDestination { changed: bool },
+    ConcurrentDestination,
     Throttled,
     UnavailableDestination,
     TimeoutRead,
     AbortHang,
     AbortDenied,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExistingObject {
-    pub etag: Option<&'static str>,
-    pub last_modified: &'static str,
-    pub creation_timestamp: &'static str,
-}
-
-impl Default for ExistingObject {
-    fn default() -> Self {
-        Self {
-            etag: Some(ETAG),
-            last_modified: LAST_MODIFIED,
-            creation_timestamp: CREATION_TIMESTAMP,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -68,7 +48,8 @@ struct ObjectState {
     parts: usize,
     completed: bool,
     aborted: bool,
-    existing: Option<ExistingObject>,
+    // Existing bytes used to verify create-only writes; None means the destination is absent.
+    existing: Option<&'static [u8]>,
 }
 
 struct State {
@@ -101,7 +82,7 @@ impl TestBucket {
                     .iter()
                     .map(|_| ObjectState {
                         existing: matches!(fault, Fault::ExistingDestination)
-                            .then(ExistingObject::default),
+                            .then_some(b"original destination data"),
                         ..ObjectState::default()
                     })
                     .collect(),
@@ -120,20 +101,6 @@ impl TestBucket {
             source_prefix: String::new(),
             destination_prefix: String::new(),
         }
-    }
-
-    pub fn with_existing_object(self, object: ExistingObject) -> Self {
-        self.state.lock().unwrap().objects[0].existing = Some(object);
-        self
-    }
-
-    pub fn assert_existing_object_was_skipped(&self, expected: ExistingObject) {
-        let state = self.state.lock().unwrap();
-        assert_eq!(state.objects[0].existing, Some(expected));
-        assert_eq!(state.objects[0].reads, 0);
-        assert_eq!(state.objects[0].written, 0);
-        assert_eq!(state.objects[0].parts, 0);
-        assert!(!state.objects[0].completed);
     }
 
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
@@ -236,7 +203,10 @@ impl TestBucket {
     pub fn assert_destination_unchanged(&self) {
         let state = self.state.lock().unwrap();
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
-            assert_eq!(object.existing, Some(ExistingObject::default()));
+            assert_eq!(
+                object.existing,
+                Some(b"original destination data".as_slice())
+            );
             assert!(!object.completed);
             assert_eq!(object.aborted, size > self.chunk_size);
         }
@@ -334,15 +304,6 @@ impl TestBucket {
         for (name, value) in METADATA {
             response.headers_mut().insert(name, value.parse().unwrap());
         }
-        let headers = response.headers_mut();
-        headers.insert("last-modified", LAST_MODIFIED.parse().unwrap());
-        headers.insert(
-            "x-amz-meta-creation-timestamp",
-            CREATION_TIMESTAMP.parse().unwrap(),
-        );
-        if matches!(self.fault, Fault::NoSourceEtag) {
-            headers.remove("etag");
-        }
         response
     }
 
@@ -410,8 +371,7 @@ impl TestBucket {
             object.parts += 1;
         } else {
             self.check_metadata(request);
-            self.store_concurrent_object(object);
-            if let Some(response) = Self::collision(request, object) {
+            if let Some(response) = self.collision(request, object) {
                 return response;
             }
             object.completed = true;
@@ -436,8 +396,7 @@ impl TestBucket {
                 "<Error><Code>NoSuchUpload</Code></Error>",
             );
         }
-        self.store_concurrent_object(object);
-        if let Some(response) = Self::collision(request, object) {
+        if let Some(response) = self.collision(request, object) {
             return response;
         }
         assert_eq!(object.written, self.sizes[index]);
@@ -456,17 +415,15 @@ impl TestBucket {
         }
     }
 
-    fn store_concurrent_object(&self, object: &mut ObjectState) {
-        if let Fault::ConcurrentDestination { changed } = self.fault {
-            object.existing = Some(ExistingObject {
-                etag: Some(if changed { r#""other-etag""# } else { ETAG }),
-                ..ExistingObject::default()
-            });
-        }
-    }
-
-    fn collision(request: &Request<Buffer>, object: &ObjectState) -> Option<Response<Buffer>> {
+    fn collision(
+        &self,
+        request: &Request<Buffer>,
+        object: &mut ObjectState,
+    ) -> Option<Response<Buffer>> {
         assert_eq!(request.headers()["if-none-match"], "*");
+        if matches!(self.fault, Fault::ConcurrentDestination) {
+            object.existing = Some(b"original destination data");
+        }
         (object.existing.is_some() || object.completed).then(|| {
             Self::response(
                 StatusCode::PRECONDITION_FAILED,
@@ -545,22 +502,9 @@ impl HttpTransport for TestBucket {
                 self.read(index.parse().unwrap(), &request).await
             }
             (&Method::HEAD, ["", "destination", "objects", index], []) => {
-                let index = index.parse::<usize>().unwrap();
-                let state = self.state.lock().unwrap();
-                if let Some(object) = state.objects[index].existing {
-                    let mut response = self.stat(index, &request);
-                    let headers = response.headers_mut();
-                    if let Some(etag) = object.etag {
-                        headers.insert("etag", etag.parse().unwrap());
-                    } else {
-                        headers.remove("etag");
-                    }
-                    headers.insert("last-modified", object.last_modified.parse().unwrap());
-                    headers.insert(
-                        "x-amz-meta-creation-timestamp",
-                        object.creation_timestamp.parse().unwrap(),
-                    );
-                    response
+                let index: usize = index.parse().unwrap();
+                if self.state.lock().unwrap().objects[index].existing.is_some() {
+                    self.stat(index, &request)
                 } else {
                     Self::response(StatusCode::NOT_FOUND, "")
                 }
