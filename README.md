@@ -187,6 +187,8 @@ chunks.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
 
+For HTTP 429 and 503, the engine also honors a valid `Retry-After` header (delay in seconds or an HTTP date). The affected storage client waits until the indicated time without holding an HTTP slot. The configured retry and timeout policies still apply.
+
 For large files, enable concurrent reads and read-ahead through `TransferConfig`:
 
 ```rust
