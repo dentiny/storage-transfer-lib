@@ -46,6 +46,7 @@ struct ObjectState {
     written: usize,
     // Number of source range GET requests served.
     reads: usize,
+    source_heads: usize,
     parts: usize,
     completed: bool,
     aborted: bool,
@@ -201,6 +202,16 @@ impl TestBucket {
         }
     }
 
+    pub fn assert_source_requests(&self, expected: &[(usize, usize)]) {
+        let state = self.state.lock().unwrap();
+        let requests: Vec<_> = state
+            .objects
+            .iter()
+            .map(|object| (object.source_heads, object.reads))
+            .collect();
+        assert_eq!(requests, expected);
+    }
+
     pub fn assert_destination_unchanged(&self) {
         let state = self.state.lock().unwrap();
         for (object, &size) in state.objects.iter().zip(self.sizes.iter()) {
@@ -291,12 +302,8 @@ impl TestBucket {
 
     fn stat(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
         assert!(!request.headers().contains_key("if-match"));
-        if index == 0 {
-            match self.fault {
-                Fault::Panic => panic!("injected worker panic"),
-                Fault::Copy => return Self::response(StatusCode::FORBIDDEN, ""),
-                _ => {}
-            }
+        if let Some(response) = self.source_fault(index) {
+            return response;
         }
         let mut response = Self::response(StatusCode::OK, "");
         response
@@ -308,7 +315,21 @@ impl TestBucket {
         response
     }
 
+    fn source_fault(&self, index: usize) -> Option<Response<Buffer>> {
+        if index == 0 {
+            match self.fault {
+                Fault::Panic => panic!("injected worker panic"),
+                Fault::Copy => return Some(Self::response(StatusCode::FORBIDDEN, "")),
+                _ => {}
+            }
+        }
+        None
+    }
+
     async fn read(&self, index: usize, request: &Request<Buffer>) -> Response<Buffer> {
+        if let Some(response) = self.source_fault(index) {
+            return response;
+        }
         if matches!(self.fault, Fault::Throttled) && self.state.lock().unwrap().failed_reads == 0 {
             self.state.lock().unwrap().failed_reads += 1;
             return Self::response(StatusCode::TOO_MANY_REQUESTS, "");
@@ -349,6 +370,9 @@ impl TestBucket {
         response
             .headers_mut()
             .insert("content-range", content_range.to_header().parse().unwrap());
+        for (name, value) in METADATA {
+            response.headers_mut().insert(name, value.parse().unwrap());
+        }
         response
     }
 
@@ -504,7 +528,9 @@ impl HttpTransport for TestBucket {
         let response = match (request.method(), path.as_slice(), params.as_slice()) {
             (&Method::GET, ["", "source"], params) => self.list(params),
             (&Method::HEAD, ["", "source", "objects", index], []) => {
-                self.stat(index.parse().unwrap(), &request)
+                let index: usize = index.parse().unwrap();
+                self.state.lock().unwrap().objects[index].source_heads += 1;
+                self.stat(index, &request)
             }
             (&Method::GET, ["", "source", "objects", index], []) => {
                 self.read(index.parse().unwrap(), &request).await
