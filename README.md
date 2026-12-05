@@ -152,6 +152,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
 | `chunk_size` | 8 MiB | Read chunk size and base write chunk size in bytes |
 | `limits.max_parts()` | 10,000 | Maximum number of write parts per object |
+| `limits.write_concurrency()` | 1 | Maximum concurrent writes per object |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
@@ -227,9 +228,10 @@ continue while the destination writes earlier chunks. `read.concurrency` must be
 positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
 concurrent reads (`read.concurrency > 1`). Source reads and destination writes
 still share `limits.max_ongoing_http_requests()`; per-object read concurrency
-cannot bypass that limit. Writes remain sequential. Memory use grows with the
-number of active objects, `chunk_size`, and
-`read.concurrency + read.prefetch`, plus buffers held by the copy and writer.
+cannot bypass that limit. Use `limits.with_write_concurrency(2)?` to allow two
+parts to upload concurrently per object. Memory use grows with the number of
+active objects, `chunk_size`, and `read.concurrency + read.prefetch`, plus
+buffers held by the copy and writer.
 
 ## Progress and reports
 
