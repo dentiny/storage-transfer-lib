@@ -71,16 +71,10 @@ pub(crate) async fn copy_prepared(
         None => source.stat(&task.path).await?,
     };
     validate_source_size(size, metadata.content_length(), first.is_some())?;
-    let write_concurrency = config
-        .limits
-        .write_concurrency()
-        .min(config.limits.max_ongoing_http_requests());
-    let write = write_options(
-        &metadata,
-        destination.info().capability(),
-        write_chunk_size,
-        write_concurrency,
-    );
+    let write = WriteOptions {
+        concurrent: config.limits.write_concurrency(),
+        ..write_options(&metadata, destination.info().capability(), write_chunk_size)
+    };
     let data = stream::iter(first.map(Ok)).chain(stream);
     match write_object(destination, task, write, data, progress).await {
         Ok(()) => Ok(CopyOutcome::Copied),
@@ -141,16 +135,10 @@ async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     Err(original)
 }
 
-fn write_options(
-    metadata: &Metadata,
-    capability: Capability,
-    chunk_size: usize,
-    concurrent: usize,
-) -> WriteOptions {
+fn write_options(metadata: &Metadata, capability: Capability, chunk_size: usize) -> WriteOptions {
     WriteOptions {
         if_not_exists: true,
         chunk: Some(chunk_size),
-        concurrent,
         content_type: metadata
             .content_type()
             .filter(|_| capability.write_with_content_type)

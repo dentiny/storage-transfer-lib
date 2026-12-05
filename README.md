@@ -228,27 +228,10 @@ continue while the destination writes earlier chunks. `read.concurrency` must be
 positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
 concurrent reads (`read.concurrency > 1`). Source reads and destination writes
 still share `limits.max_ongoing_http_requests()`; per-object read concurrency
-cannot bypass that limit. Memory use grows with the number of active objects,
-`chunk_size`, and `read.concurrency + read.prefetch`, plus buffers held by the
-copy and writer.
-
-For concurrent multipart uploads within a single object, configure the writer
-through `TransferLimits`:
-
-```rust
-use storage_transfer_lib::{TransferConfig, TransferLimits};
-
-let config = TransferConfig {
-    limits: TransferLimits::new(1024, 8)?.with_write_concurrency(2)?,
-    ..TransferConfig::default()
-};
-```
-
-Each object can upload up to two parts at once in this example. Its write
-concurrency is capped by the shared HTTP request limit, and all objects still
-share that limit with source reads and listing. Higher write concurrency can
-retain more part buffers per active object. Large objects can also use parts
-larger than `chunk_size` to stay within the part-count limit.
+cannot bypass that limit. Use `limits.with_write_concurrency(2)?` to allow two
+parts to upload concurrently per object. Memory use grows with the number of
+active objects, `chunk_size`, and `read.concurrency + read.prefetch`, plus
+buffers held by the copy and writer.
 
 ## Progress and reports
 

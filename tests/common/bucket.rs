@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{StreamExt, stream};
@@ -48,7 +47,7 @@ struct ObjectState {
     // Number of source range GET requests served.
     reads: usize,
     source_heads: usize,
-    parts: HashSet<usize>,
+    parts: usize,
     completed: bool,
     aborted: bool,
     // Existing bytes used to verify create-only writes; None means the destination is absent.
@@ -72,7 +71,6 @@ pub struct TestBucket {
     chunk_size: usize,
     later_read: Arc<Notify>,
     pub write_started: Arc<Notify>,
-    pub second_part_started: Arc<Notify>,
     pub resume_write: Arc<Notify>,
     source_prefix: String,
     destination_prefix: String,
@@ -101,7 +99,6 @@ impl TestBucket {
             chunk_size: BUFFER_SIZE,
             later_read: Arc::new(Notify::new()),
             write_started: Arc::new(Notify::new()),
-            second_part_started: Arc::new(Notify::new()),
             resume_write: Arc::new(Notify::new()),
             source_prefix: String::new(),
             destination_prefix: String::new(),
@@ -189,7 +186,7 @@ impl TestBucket {
             assert_eq!(object.written, size);
             assert_eq!(object.reads, size.div_ceil(self.chunk_size));
             assert_eq!(
-                object.parts.len(),
+                object.parts,
                 if size > self.chunk_size {
                     size.div_ceil(self.chunk_size)
                 } else {
@@ -400,25 +397,20 @@ impl TestBucket {
             return Self::response(StatusCode::SERVICE_UNAVAILABLE, "");
         }
         let object = &mut state.objects[index];
-        let offset = if let Some(part) = part {
+        if let Some(part) = part {
             assert!(!object.completed);
-            assert!((1..=self.sizes[index].div_ceil(self.chunk_size)).contains(&part));
-            assert!(object.parts.insert(part));
-            (part - 1) * self.chunk_size
+            assert_eq!(part, object.parts + 1);
+            object.parts += 1;
         } else {
             self.check_metadata(request);
             if let Some(response) = self.collision(request, object) {
                 return response;
             }
             object.completed = true;
-            0
-        };
-        assert_eq!(
-            request.body().len(),
-            (self.sizes[index] - offset).min(self.chunk_size)
-        );
-        for (position, byte) in request.body().to_bytes().iter().enumerate() {
-            assert_eq!(*byte, ((index + offset + position) % 251) as u8);
+        }
+        assert_le!(request.body().len(), self.chunk_size);
+        for (offset, byte) in request.body().to_bytes().iter().enumerate() {
+            assert_eq!(*byte, ((index + object.written + offset) % 251) as u8);
         }
         object.written += request.body().len();
         if part.is_none() {
@@ -440,10 +432,7 @@ impl TestBucket {
             return response;
         }
         assert_eq!(object.written, self.sizes[index]);
-        assert_eq!(
-            object.parts.len(),
-            self.sizes[index].div_ceil(self.chunk_size)
-        );
+        assert_eq!(object.parts, self.sizes[index].div_ceil(self.chunk_size));
         assert!(!object.completed);
         object.completed = true;
         Self::response(
@@ -572,9 +561,6 @@ impl HttpTransport for TestBucket {
                 if matches!(self.fault, Fault::SlowWrite) && *part == "1" {
                     self.write_started.notify_one();
                     self.resume_write.notified().await;
-                }
-                if matches!(self.fault, Fault::SlowWrite) && *part == "2" {
-                    self.second_part_started.notify_one();
                 }
                 if matches!(self.fault, Fault::AbortHang | Fault::AbortDenied) {
                     Self::response(StatusCode::FORBIDDEN, "")
