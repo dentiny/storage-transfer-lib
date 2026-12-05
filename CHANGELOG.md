@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.8
+
+- Add `TransferLimits::with_write_concurrency()` to configure concurrent writes per object. The default is one, capped by the shared HTTP request limit. (#45)
+
 ## 0.3.7
 
 - Reuse source reader metadata to avoid a separate HEAD on non-empty S3 objects. Sources that do not return metadata with data still use stat. (#43)
