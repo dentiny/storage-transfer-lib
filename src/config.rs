@@ -23,6 +23,7 @@ pub struct TransferLimits {
     max_queued_objects: NonZeroUsize,
     max_ongoing_http_requests: NonZeroUsize,
     list_concurrency: NonZeroUsize,
+    write_concurrency: NonZeroUsize,
     max_parts: NonZeroU64,
     flat_s3_listing: bool,
 }
@@ -36,6 +37,7 @@ impl TransferLimits {
                 max_ongoing_http_requests,
             )?,
             list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
+            write_concurrency: NonZeroUsize::MIN,
             max_parts: DEFAULT_MAX_PARTS,
             flat_s3_listing: false,
         })
@@ -54,6 +56,23 @@ impl TransferLimits {
     /// Maximum simultaneous directory-list tasks.
     pub fn list_concurrency(self) -> usize {
         self.list_concurrency.get()
+    }
+
+    /// Set the maximum concurrent writes per object (one by default).
+    ///
+    /// This is capped by the shared HTTP request limit. Higher values can
+    /// retain more write buffers per active object.
+    ///
+    /// # Errors
+    /// Returns an error for zero or values above Tokio's semaphore limit.
+    pub fn with_write_concurrency(mut self, concurrency: usize) -> Result<Self> {
+        self.write_concurrency = validate_limit("write_concurrency", concurrency)?;
+        Ok(self)
+    }
+
+    /// Configured maximum concurrent writes per object.
+    pub fn write_concurrency(self) -> usize {
+        self.write_concurrency.get()
     }
 
     /// Set the maximum number of write parts per object (10,000 by default).

@@ -6,6 +6,35 @@ use more_asserts::{assert_gt, assert_lt};
 use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress};
 
 #[tokio::test]
+async fn uploads_two_parts_of_one_object_concurrently() {
+    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::SlowWrite);
+    let limits = TransferLimits::new(1, 2)
+        .unwrap()
+        .with_write_concurrency(2)
+        .unwrap();
+    let mut engine = bucket.engine(limits);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let run = engine.run();
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("finished before the blocked write: {result:?}"),
+            _ = bucket.write_started.notified() => {}
+        }
+        tokio::select! {
+            result = &mut run => panic!("finished before the second part started: {result:?}"),
+            _ = bucket.second_part_started.notified() => {}
+        }
+        bucket.resume_write.notify_one();
+        run.await
+    })
+    .await
+    .expect("the second part did not start while the first was blocked")
+    .unwrap();
+    assert_eq!(result.copied_objects, 1);
+    bucket.assert_completed(2);
+}
+
+#[tokio::test]
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
     let config = TransferConfig {
         limits: TransferLimits::new(1, 3).unwrap(),
@@ -150,7 +179,12 @@ async fn existing_destination_is_not_overwritten() {
         // its own fixture so it starts with a fresh upload and the same collision.
         let bucket = TestBucket::new(&[size], Fault::ExistingDestination);
         let mut engine = bucket
-            .engine(TransferLimits::new(1, 1).unwrap())
+            .engine(
+                TransferLimits::new(1, 2)
+                    .unwrap()
+                    .with_write_concurrency(2)
+                    .unwrap(),
+            )
             .with_tolerate_errors(true);
         assert!(
             matches!(engine.run().await, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
@@ -270,12 +304,18 @@ async fn retries_both_operators() {
 
 #[tokio::test(start_paused = true)]
 async fn retries_sustained_multipart_throttling() {
-    let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::MultipartThrottled);
-    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
-    let summary = engine.run().await.unwrap();
-    assert_eq!(summary.copied_objects, 1);
-    bucket.assert_completed(1);
-    bucket.assert_failures(0, 4, 0);
+    for concurrency in [1, 2] {
+        let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::MultipartThrottled);
+        let limits = TransferLimits::new(1, concurrency)
+            .unwrap()
+            .with_write_concurrency(concurrency)
+            .unwrap();
+        let mut engine = bucket.engine(limits);
+        let summary = engine.run().await.unwrap();
+        assert_eq!(summary.copied_objects, 1);
+        bucket.assert_completed(concurrency);
+        bucket.assert_failures(0, 4, 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
