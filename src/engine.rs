@@ -2,18 +2,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use opendal::Operator;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::lister::LocalFsLister;
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
-use crate::validation::{validate_config, validate_transfer};
+use crate::validation::{validate_config, validate_descendant, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
-    BucketProducer, Error, HttpConcurrencyLimitLayer, Result, TransferConfig, TransferProgress,
-    TransferStats,
+    BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
+    TransferProgress, TransferStats,
 };
 
 pub struct TransferEngine {
@@ -119,12 +119,27 @@ impl TransferEngine {
 
     // A mutable borrow allows one transfer at a time per engine.
     pub async fn run(&mut self) -> Result<TransferProgress> {
-        self.run_inner(None).await
+        self.run_inner(None, None).await
+    }
+
+    /// Copy an explicit stream of file tasks instead of enumerating the source.
+    ///
+    /// Task paths are relative to the same source and destination roots as
+    /// [`Self::run`]. The caller must supply unique paths and their expected file
+    /// sizes. The engine retains the usual bounded queue, shared HTTP limit,
+    /// source-size checks, and create-only writes.
+    pub async fn run_tasks<I>(&mut self, tasks: I) -> Result<TransferProgress>
+    where
+        I: IntoIterator<Item = ObjectTask>,
+        I::IntoIter: Send + 'static,
+    {
+        self.run_inner(None, Some(Box::new(tasks.into_iter())))
+            .await
     }
 
     pub async fn run_with_report(&mut self, path: &Path) -> Result<TransferProgress> {
         let report = Report::create(path).await?;
-        let result = self.run_inner(Some(report.clone())).await;
+        let result = self.run_inner(Some(report.clone()), None).await;
         let progress = *self.progress.borrow();
         let reported = report.finished(progress, &result).await;
         let progress = result?;
@@ -132,7 +147,11 @@ impl TransferEngine {
         Ok(progress)
     }
 
-    async fn run_inner(&mut self, report: Option<Report>) -> Result<TransferProgress> {
+    async fn run_inner(
+        &mut self,
+        report: Option<Report>,
+        manifest: Option<Box<dyn Iterator<Item = ObjectTask> + Send>>,
+    ) -> Result<TransferProgress> {
         self.progress.send_replace(TransferProgress::default());
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
@@ -142,19 +161,40 @@ impl TransferEngine {
             &self.config,
         );
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let (producer, queue) = match &self.source {
-            Source::Local(_) => BucketProducer::with_lister(
-                Box::new(LocalFsLister::new(&source, &self.config)),
-                self.config.limits,
-            ),
-            Source::OpenDal(_) => BucketProducer::new(source.clone(), self.config.limits),
-        };
-        let producer = producer
-            .with_progress(self.progress.clone())
-            .with_stats(stats.clone())
-            .with_error_tolerance(self.tolerate_errors, report.clone());
         let mut tasks = JoinSet::new();
-        let producer = tasks.spawn(producer.run());
+        let (producer, queue) = if let Some(manifest) = manifest {
+            let (sender, queue) = mpsc::channel(self.config.limits.max_queued_objects());
+            let progress = self.progress.clone();
+            let stats = stats.clone();
+            let producer = tasks.spawn(async move {
+                for task in manifest {
+                    validate_descendant(&task.path, task.metadata.mode())?;
+                    if !task.metadata.is_file() {
+                        return Err(Error::UnsupportedEntry(task.path));
+                    }
+                    let permit = sender.reserve().await.map_err(|_| Error::ConsumerClosed)?;
+                    progress.send_modify(|progress| progress.listed_objects += 1);
+                    stats.update(|stats| stats.copy_queue_size += 1);
+                    permit.send(task);
+                }
+                stats.update(|stats| stats.listing_finished = true);
+                Ok(())
+            });
+            (producer, queue)
+        } else {
+            let (producer, queue) = match &self.source {
+                Source::Local(_) => BucketProducer::with_lister(
+                    Box::new(LocalFsLister::new(&source, &self.config)),
+                    self.config.limits,
+                ),
+                Source::OpenDal(_) => BucketProducer::new(source.clone(), self.config.limits),
+            };
+            let producer = producer
+                .with_progress(self.progress.clone())
+                .with_stats(stats.clone())
+                .with_error_tolerance(self.tolerate_errors, report.clone());
+            (tasks.spawn(producer.run()), queue)
+        };
         let queue = Arc::new(Mutex::new(queue));
         let worker = CopyWorker {
             source,
