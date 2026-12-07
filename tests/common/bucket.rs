@@ -61,6 +61,7 @@ struct State {
     failed_reads: usize,
     failed_writes: usize,
     aborts: usize,
+    list_requests: usize,
 }
 
 #[derive(Clone)]
@@ -93,6 +94,7 @@ impl TestBucket {
                 failed_reads: 0,
                 failed_writes: 0,
                 aborts: 0,
+                list_requests: 0,
             })),
             sizes: sizes.into(),
             fault,
@@ -202,6 +204,10 @@ impl TestBucket {
         }
     }
 
+    pub fn assert_no_list_requests(&self) {
+        assert_eq!(self.state.lock().unwrap().list_requests, 0);
+    }
+
     pub fn assert_source_requests(&self, expected: &[(usize, usize)]) {
         let state = self.state.lock().unwrap();
         let requests: Vec<_> = state
@@ -250,6 +256,7 @@ impl TestBucket {
     }
 
     fn list(&self, query: &[(&str, &str)]) -> Response<Buffer> {
+        self.state.lock().unwrap().list_requests += 1;
         let param = |name| {
             query
                 .iter()

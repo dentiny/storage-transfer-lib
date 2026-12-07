@@ -3,7 +3,46 @@ mod common;
 
 use common::{BUFFER_SIZE, Fault, TestBucket};
 use more_asserts::{assert_gt, assert_lt};
-use storage_transfer_lib::{Error, ReadConfig, TransferConfig, TransferLimits, TransferProgress};
+use opendal::MetadataBuilder;
+use storage_transfer_lib::{
+    Error, ObjectTask, ReadConfig, TransferConfig, TransferLimits, TransferProgress,
+};
+
+#[tokio::test]
+async fn copies_an_explicit_manifest_without_listing_the_source() {
+    let sizes = [17, BUFFER_SIZE + 1];
+    let bucket = TestBucket::new(&sizes, Fault::None);
+    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+    let tasks = sizes.into_iter().enumerate().map(|(i, size)| ObjectTask {
+        path: format!("objects/{i}"),
+        metadata: MetadataBuilder::file(size as u64).build(),
+    });
+    let progress = engine.run_tasks(tasks.collect()).await.unwrap();
+    assert_eq!(progress.listed_objects, 2);
+    assert_eq!(progress.copied_objects, 2);
+    assert_eq!(
+        progress.copied_bytes,
+        sizes.into_iter().sum::<usize>() as u64
+    );
+    bucket.assert_no_list_requests();
+    bucket.assert_completed(1);
+}
+
+#[tokio::test]
+async fn rejects_out_of_scope_manifest_paths() {
+    let bucket = TestBucket::new(&[17], Fault::None);
+    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+    let progress = engine.subscribe();
+    let result = engine
+        .run_tasks(vec![ObjectTask {
+            path: "../objects/0".to_owned(),
+            metadata: MetadataBuilder::file(17).build(),
+        }])
+        .await;
+    assert!(matches!(result, Err(Error::UnsupportedEntry(_))));
+    assert_eq!(progress.borrow().copied_objects, 0);
+    bucket.assert_no_list_requests();
+}
 
 #[tokio::test]
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {

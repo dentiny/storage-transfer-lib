@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow `TransferEngine::run_tasks()` to copy an explicit file manifest without enumerating the source.
+
 ## 0.3.8
 
 - Add `TransferLimits::with_write_concurrency()` to configure concurrent writes per object. The default is one, capped by the shared HTTP request limit. (#45)

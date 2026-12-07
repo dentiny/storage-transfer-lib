@@ -5,15 +5,15 @@ use opendal::Operator;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
-use crate::lister::LocalFsLister;
+use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
-    BucketProducer, Error, HttpConcurrencyLimitLayer, Result, TransferConfig, TransferProgress,
-    TransferStats,
+    BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
+    TransferProgress, TransferStats,
 };
 
 pub struct TransferEngine {
@@ -119,12 +119,18 @@ impl TransferEngine {
 
     // A mutable borrow allows one transfer at a time per engine.
     pub async fn run(&mut self) -> Result<TransferProgress> {
-        self.run_inner(None).await
+        self.run_inner(None, None).await
+    }
+
+    /// Copy the supplied file tasks without listing the source backend.
+    /// Paths must be unique and relative to the transfer roots.
+    pub async fn run_tasks(&mut self, tasks: Vec<ObjectTask>) -> Result<TransferProgress> {
+        self.run_inner(None, Some(ManifestLister(tasks))).await
     }
 
     pub async fn run_with_report(&mut self, path: &Path) -> Result<TransferProgress> {
         let report = Report::create(path).await?;
-        let result = self.run_inner(Some(report.clone())).await;
+        let result = self.run_inner(Some(report.clone()), None).await;
         let progress = *self.progress.borrow();
         let reported = report.finished(progress, &result).await;
         let progress = result?;
@@ -132,7 +138,11 @@ impl TransferEngine {
         Ok(progress)
     }
 
-    async fn run_inner(&mut self, report: Option<Report>) -> Result<TransferProgress> {
+    async fn run_inner(
+        &mut self,
+        report: Option<Report>,
+        manifest: Option<ManifestLister>,
+    ) -> Result<TransferProgress> {
         self.progress.send_replace(TransferProgress::default());
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
@@ -142,13 +152,14 @@ impl TransferEngine {
             &self.config,
         );
         let destination = with_policies(self.destination.clone().layer(layer), &self.config);
-        let (producer, queue) = match &self.source {
-            Source::Local(_) => BucketProducer::with_lister(
-                Box::new(LocalFsLister::new(&source, &self.config)),
-                self.config.limits,
-            ),
-            Source::OpenDal(_) => BucketProducer::new(source.clone(), self.config.limits),
+        let lister: Box<dyn DirectoryLister> = match (manifest, &self.source) {
+            (Some(manifest), _) => Box::new(manifest),
+            (None, Source::Local(_)) => Box::new(LocalFsLister::new(&source, &self.config)),
+            (None, Source::OpenDal(_)) => {
+                Box::new(OpenDalLister::new(source.clone(), self.config.limits))
+            }
         };
+        let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone())
