@@ -17,7 +17,7 @@ async fn copies_an_explicit_manifest_without_listing_the_source() {
         path: format!("objects/{i}"),
         metadata: MetadataBuilder::file(size as u64).build(),
     });
-    let progress = engine.run_tasks(tasks).await.unwrap();
+    let progress = engine.run_tasks(tasks.collect()).await.unwrap();
     assert_eq!(progress.listed_objects, 2);
     assert_eq!(progress.copied_objects, 2);
     assert_eq!(
@@ -34,7 +34,7 @@ async fn rejects_out_of_scope_manifest_paths() {
     let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
     let progress = engine.subscribe();
     let result = engine
-        .run_tasks([ObjectTask {
+        .run_tasks(vec![ObjectTask {
             path: "../objects/0".to_owned(),
             metadata: MetadataBuilder::file(17).build(),
         }])
