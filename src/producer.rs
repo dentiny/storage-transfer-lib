@@ -30,8 +30,7 @@ struct PendingDirectories {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
-        let recursive = limits.flat_s3_listing() && source.info().scheme() == "s3";
-        Self::with_lister(Box::new(OpenDalLister { source, recursive }), limits)
+        Self::with_lister(Box::new(OpenDalLister::new(source, limits)), limits)
     }
 
     pub(crate) fn with_lister(
