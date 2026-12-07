@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.9
+
 - Allow `TransferEngine::run_tasks()` to copy an explicit file manifest without enumerating the source.
 
 ## 0.3.8
