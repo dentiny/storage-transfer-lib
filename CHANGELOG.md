@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.10
+
+- Preserve per-object audit reports for explicit manifests with `TransferEngine::run_tasks_with_report()`.
+
 ## 0.3.9
 
 - Allow `TransferEngine::run_tasks()` to copy an explicit file manifest without enumerating the source.

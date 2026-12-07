@@ -29,6 +29,49 @@ async fn copies_an_explicit_manifest_without_listing_the_source() {
 }
 
 #[tokio::test]
+async fn reports_failed_and_copied_manifest_objects_without_listing() {
+    let bucket = TestBucket::new(&[17, 18], Fault::Copy);
+    let mut engine = bucket
+        .engine(TransferLimits::new(1, 1).unwrap())
+        .with_tolerate_errors(true);
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("report.jsonl");
+    let tasks = [17, 18]
+        .into_iter()
+        .enumerate()
+        .map(|(index, size)| ObjectTask {
+            path: format!("objects/{index}"),
+            metadata: MetadataBuilder::file(size).build(),
+        })
+        .collect();
+    assert_eq!(
+        engine
+            .run_tasks_with_report(tasks, &report)
+            .await
+            .unwrap()
+            .copied_bytes,
+        18
+    );
+    let content = tokio::fs::read_to_string(report).await.unwrap();
+    let records: Vec<serde_json::Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        records
+            .iter()
+            .any(|record| record["path"] == "objects/0" && record["status"] == "failed")
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record["path"] == "objects/1" && record["status"] == "copied")
+    );
+    assert_eq!(records.last().unwrap()["type"], "finished");
+    bucket.assert_no_list_requests();
+}
+
+#[tokio::test]
 async fn rejects_out_of_scope_manifest_paths() {
     let bucket = TestBucket::new(&[17], Fault::None);
     let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());

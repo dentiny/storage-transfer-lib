@@ -129,8 +129,25 @@ impl TransferEngine {
     }
 
     pub async fn run_with_report(&mut self, path: &Path) -> Result<TransferProgress> {
+        self.run_reporting(path, None).await
+    }
+
+    /// Copy an explicit manifest and write the usual per-object audit report.
+    pub async fn run_tasks_with_report(
+        &mut self,
+        tasks: Vec<ObjectTask>,
+        path: &Path,
+    ) -> Result<TransferProgress> {
+        self.run_reporting(path, Some(ManifestLister(tasks))).await
+    }
+
+    async fn run_reporting(
+        &mut self,
+        path: &Path,
+        manifest: Option<ManifestLister>,
+    ) -> Result<TransferProgress> {
         let report = Report::create(path).await?;
-        let result = self.run_inner(Some(report.clone()), None).await;
+        let result = self.run_inner(Some(report.clone()), manifest).await;
         let progress = *self.progress.borrow();
         let reported = report.finished(progress, &result).await;
         let progress = result?;
