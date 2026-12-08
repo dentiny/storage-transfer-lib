@@ -284,6 +284,36 @@ parts to upload concurrently per object. Memory use grows with the number of
 active objects, `chunk_size`, and `read.concurrency + read.prefetch`, plus
 buffers held by the copy and writer.
 
+### High-BDP WAN HTTP transport
+
+OpenDAL's default `reqwest` client negotiates HTTP/2 via ALPN when the server
+advertises it. Over high-RTT WAN links, HTTP/2 multiplexes concurrent object
+range reads onto a single TCP connection bounded by HTTP/2 flow-control windows
+and TCP head-of-line blocking. Use `HttpTransportConfig` and
+`with_http_transport` to force HTTP/1.1 with a large keep-alive connection pool
+so concurrent range reads open parallel TCP connections without repeated TLS
+handshakes:
+
+```rust,ignore
+use storage_transfer_lib::{HttpTransportConfig, with_http_transport};
+
+let transport = HttpTransportConfig::default();
+let source = with_http_transport(source, &transport)?;
+```
+
+When configuring custom TLS or mTLS settings on a `reqwest::ClientBuilder`,
+apply the same transport defaults and attach the client with
+`with_reqwest_client`:
+
+```rust,ignore
+use storage_transfer_lib::{HttpTransportConfig, with_reqwest_client};
+
+let client = HttpTransportConfig::default()
+    .apply(mtls_reqwest_builder)
+    .build()?;
+let source = with_reqwest_client(source, client);
+```
+
 ## Progress and reports
 
 `engine.subscribe_stats()` returns a separate `watch::Receiver<TransferStats>`
