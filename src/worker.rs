@@ -7,6 +7,8 @@ use crate::copy::{CopyOutcome, copy_prepared};
 use crate::report::Report;
 use crate::stats::Stats;
 
+#[cfg(feature = "s3-multipart-resume")]
+use crate::{HttpConcurrencyLimitLayer, S3MultipartResume};
 use crate::{ObjectTask, Result, TransferConfig, TransferProgress};
 
 #[derive(Clone)]
@@ -20,9 +22,38 @@ pub(crate) struct CopyWorker {
     pub report: Option<Report>,
     pub tolerate_errors: bool,
     pub resume: bool,
+    #[cfg(feature = "s3-multipart-resume")]
+    pub multipart: Option<(S3MultipartResume, HttpConcurrencyLimitLayer)>,
 }
 
 impl CopyWorker {
+    async fn copy(&self, task: &ObjectTask) -> Result<CopyOutcome> {
+        #[cfg(feature = "s3-multipart-resume")]
+        if let Some((resume, http)) = &self.multipart
+            && resume.covers(task)
+        {
+            return resume
+                .copy(
+                    &self.source,
+                    &self.destination,
+                    task,
+                    &self.config,
+                    http,
+                    &self.progress,
+                )
+                .await;
+        }
+        copy_prepared(
+            &self.source,
+            &self.destination,
+            task,
+            &self.config,
+            self.resume,
+            Some(&self.progress),
+        )
+        .await
+    }
+
     pub async fn run(self) -> Result<()> {
         loop {
             let task = self.queue.lock().await.recv().await;
@@ -31,15 +62,7 @@ impl CopyWorker {
             };
             self.stats.update(|stats| stats.copy_queue_size -= 1);
             let _copy = self.stats.track(|stats| &mut stats.active_copies);
-            let result = copy_prepared(
-                &self.source,
-                &self.destination,
-                &task,
-                &self.config,
-                self.resume,
-                Some(&self.progress),
-            )
-            .await;
+            let result = self.copy(&task).await;
             if matches!(result, Ok(CopyOutcome::Copied)) {
                 self.progress.send_modify(|progress| {
                     progress.copied_objects += 1;

@@ -11,6 +11,8 @@ use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
+#[cfg(feature = "s3-multipart-resume")]
+use crate::S3MultipartResume;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
     TransferProgress, TransferStats,
@@ -25,6 +27,8 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
     resume: bool,
+    #[cfg(feature = "s3-multipart-resume")]
+    multipart: Option<S3MultipartResume>,
 }
 
 enum Source {
@@ -85,6 +89,8 @@ impl TransferEngine {
             stats,
             tolerate_errors: false,
             resume: false,
+            #[cfg(feature = "s3-multipart-resume")]
+            multipart: None,
         })
     }
 
@@ -110,6 +116,17 @@ impl TransferEngine {
             ));
         }
         self.resume = true;
+        Ok(self)
+    }
+
+    /// Enable restart-safe multipart for large objects on an S3 destination.
+    ///
+    /// The supplied S3 client controls retries and timeouts for multipart
+    /// requests. Those requests share the engine HTTP concurrency budget.
+    #[cfg(feature = "s3-multipart-resume")]
+    pub fn with_s3_multipart_resume(mut self, resume: S3MultipartResume) -> Result<Self> {
+        resume.validate(&self.destination)?;
+        self.multipart = Some(resume);
         Ok(self)
     }
 
@@ -174,7 +191,8 @@ impl TransferEngine {
             self.source.operator().clone().layer(layer.clone()),
             &self.config,
         );
-        let destination = with_policies(self.destination.clone().layer(layer), &self.config);
+        let destination =
+            with_policies(self.destination.clone().layer(layer.clone()), &self.config);
         let lister: Box<dyn DirectoryLister> = match (manifest, &self.source) {
             (Some(manifest), _) => Box::new(manifest),
             (None, Source::Local(_)) => Box::new(LocalFsLister::new(&source, &self.config)),
@@ -200,6 +218,8 @@ impl TransferEngine {
             report,
             tolerate_errors: self.tolerate_errors,
             resume: self.resume,
+            #[cfg(feature = "s3-multipart-resume")]
+            multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };
         for _ in 0..self.config.limits.worker_count() {
             tasks.spawn(worker.clone().run());
