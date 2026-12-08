@@ -5,7 +5,6 @@ mod engine;
 mod error;
 mod http_limit;
 mod lister;
-#[cfg(feature = "s3-multipart-resume")]
 mod multipart;
 mod operator;
 mod producer;
@@ -21,7 +20,6 @@ pub use copy::copy_object;
 pub use engine::TransferEngine;
 pub use error::{Error, Result};
 pub use http_limit::HttpConcurrencyLimitLayer;
-#[cfg(feature = "s3-multipart-resume")]
 pub use multipart::S3MultipartResume;
 pub use producer::BucketProducer;
 pub use stats::TransferStats;

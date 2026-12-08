@@ -1,5 +1,3 @@
-#![cfg(feature = "s3-multipart-resume")]
-
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -21,7 +19,10 @@ use opendal::{
     MetadataBuilder, Operator,
     services::{Fs, S3},
 };
-use storage_transfer_lib::{ObjectTask, S3MultipartResume, TransferConfig, TransferEngine};
+use storage_transfer_lib::{
+    ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig, TransferEngine,
+    TransferProgress,
+};
 use tokio::{net::TcpListener, task::JoinSet};
 
 const PART: usize = 5 * 1024 * 1024;
@@ -217,34 +218,58 @@ fn task() -> Vec<ObjectTask> {
     }]
 }
 
+struct Fixture {
+    _server: JoinSet<()>,
+    endpoint: String,
+    bucket: Arc<Mutex<Bucket>>,
+    input: tempfile::TempDir,
+    state: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new(bucket: Bucket, data: &[u8]) -> Self {
+        opendal::install_default();
+        let bucket = Arc::new(Mutex::new(bucket));
+        let (_server, endpoint) = serve(bucket.clone()).await;
+        let input = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(input.path().join("large"), data).unwrap();
+        Self {
+            _server,
+            endpoint,
+            bucket,
+            input,
+            state,
+        }
+    }
+
+    async fn run(&self) -> TransferResult<TransferProgress> {
+        engine(&self.endpoint, self.input.path(), self.state.path())
+            .run_tasks(task())
+            .await
+    }
+}
+
 #[tokio::test]
 async fn reuses_committed_parts_after_worker_replacement() {
-    opendal::install_default();
-    let bucket = Arc::new(Mutex::new(Bucket::default()));
-    let (_server, endpoint) = serve(bucket.clone()).await;
-    let input = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
     let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
-    tokio::fs::write(input.path().join("large"), &data)
-        .await
-        .unwrap();
-    let fresh = || engine(&endpoint, input.path(), state.path());
-    let failed = fresh().run_tasks(task()).await.unwrap_err();
+    let fixture = Fixture::new(Bucket::default(), &data).await;
+    let failed = fixture.run().await.unwrap_err();
     assert!(failed.to_string().contains("SlowDown"));
     {
-        let mut s = bucket.lock().unwrap();
+        let mut s = fixture.bucket.lock().unwrap();
         assert_eq!(s.writes, [1, 2]);
         assert_eq!(s.uploaded.len(), 1);
         assert!(!s.aborted);
         s.allow_second = true;
     }
-    let progress = fresh().run_tasks(task()).await.unwrap();
+    let progress = fixture.run().await.unwrap();
     assert_eq!(progress.read_bytes, 17);
     assert_eq!(progress.copied_bytes, SIZE as u64);
-    let progress = fresh().run_tasks(task()).await.unwrap();
+    let progress = fixture.run().await.unwrap();
     assert_eq!(progress.read_bytes, 0);
 
-    let s = bucket.lock().unwrap();
+    let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.writes, [1, 2, 2]);
     assert_eq!(s.initiated, 1);
     assert_eq!(s.committed.as_deref(), Some(data.as_slice()));
@@ -252,66 +277,52 @@ async fn reuses_committed_parts_after_worker_replacement() {
 
 #[tokio::test]
 async fn refuses_to_reuse_parts_after_source_changes() {
-    opendal::install_default();
-    let bucket = Arc::new(Mutex::new(Bucket::default()));
-    let (_server, endpoint) = serve(bucket.clone()).await;
-    let input = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let path = input.path().join("large");
-    let fresh = || engine(&endpoint, input.path(), state.path());
-    std::fs::write(&path, vec![1; SIZE]).unwrap();
-    assert!(fresh().run_tasks(task()).await.is_err());
+    let fixture = Fixture::new(Bucket::default(), &vec![1; SIZE]).await;
+    let path = fixture.input.path().join("large");
+    assert!(fixture.run().await.is_err());
     std::fs::write(&path, vec![2; SIZE]).unwrap();
     std::fs::File::open(&path)
         .unwrap()
         .set_modified(SystemTime::now() + Duration::from_secs(60))
         .unwrap();
-    let failed = fresh().run_tasks(task()).await.unwrap_err();
+    let failed = fixture.run().await.unwrap_err();
     assert!(failed.to_string().contains("source identity changed"));
-    let s = bucket.lock().unwrap();
+    let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.writes, [1, 2]);
     assert!(s.committed.is_none());
 }
 
 #[tokio::test]
 async fn starts_new_upload_only_when_old_session_is_gone() {
-    opendal::install_default();
-    let bucket = Arc::new(Mutex::new(Bucket::default()));
-    let (_server, endpoint) = serve(bucket.clone()).await;
-    let input = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    std::fs::write(input.path().join("large"), vec![42; SIZE]).unwrap();
-    let fresh = || engine(&endpoint, input.path(), state.path());
-    assert!(fresh().run_tasks(task()).await.is_err());
+    let fixture = Fixture::new(Bucket::default(), &vec![42; SIZE]).await;
+    assert!(fixture.run().await.is_err());
     {
-        let mut s = bucket.lock().unwrap();
+        let mut s = fixture.bucket.lock().unwrap();
         s.allow_second = true;
         s.expire_on_list = true;
     }
-    let progress = fresh().run_tasks(task()).await.unwrap();
+    let progress = fixture.run().await.unwrap();
     assert_eq!(progress.read_bytes, SIZE as u64);
-    let s = bucket.lock().unwrap();
+    let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.initiated, 2);
     assert_eq!(s.writes, [1, 2, 1, 2]);
 }
 
 #[tokio::test]
 async fn recognizes_completion_when_response_is_lost() {
-    opendal::install_default();
-    let bucket = Arc::new(Mutex::new(Bucket {
-        allow_second: true,
-        lose_complete_response: true,
-        ..Bucket::default()
-    }));
-    let (_server, endpoint) = serve(bucket.clone()).await;
-    let input = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    std::fs::write(input.path().join("large"), vec![9; SIZE]).unwrap();
-    let fresh = || engine(&endpoint, input.path(), state.path());
+    let fixture = Fixture::new(
+        Bucket {
+            allow_second: true,
+            lose_complete_response: true,
+            ..Bucket::default()
+        },
+        &vec![9; SIZE],
+    )
+    .await;
 
-    assert!(fresh().run_tasks(task()).await.is_err());
-    assert!(bucket.lock().unwrap().committed.is_some());
-    let progress = fresh().run_tasks(task()).await.unwrap();
+    assert!(fixture.run().await.is_err());
+    assert!(fixture.bucket.lock().unwrap().committed.is_some());
+    let progress = fixture.run().await.unwrap();
     assert_eq!(progress.read_bytes, 0);
-    assert_eq!(bucket.lock().unwrap().writes, [1, 2]);
+    assert_eq!(fixture.bucket.lock().unwrap().writes, [1, 2]);
 }

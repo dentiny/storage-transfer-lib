@@ -13,12 +13,10 @@ categories = ["filesystem", "asynchronous"]
 [features]
 default = ["s3"]
 s3 = ["opendal/services-s3", "opendal/http-transport-reqwest"]
-s3-multipart-resume = ["s3", "dep:aws-sdk-s3", "dep:sha2", "dep:uuid"]
 
 [dependencies]
-aws-sdk-s3 = { version = "=1.124.0", default-features = false, features = ["rt-tokio", "rustls", "default-https-client"], optional = true }
-sha2 = { version = "0.10.9", optional = true }
-uuid = { version = "1", features = ["v4"], optional = true }
+aws-sdk-s3 = { version = "=1.124.0", default-features = false, features = ["rt-tokio", "rustls", "default-https-client"] }
+sha2 = "0.10.9"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http = "1.5.0"
 httpdate = "1.0.3"

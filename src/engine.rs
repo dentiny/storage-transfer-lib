@@ -12,8 +12,8 @@ use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
-    BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
-    TransferProgress, TransferStats,
+    BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, S3MultipartResume,
+    TransferConfig, TransferProgress, TransferStats,
 };
 
 pub struct TransferEngine {
@@ -25,8 +25,7 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
     resume: bool,
-    #[cfg(feature = "s3-multipart-resume")]
-    multipart: Option<crate::S3MultipartResume>,
+    multipart: Option<S3MultipartResume>,
 }
 
 enum Source {
@@ -81,7 +80,6 @@ impl TransferEngine {
             stats,
             tolerate_errors: false,
             resume: false,
-            #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
     }
@@ -115,8 +113,7 @@ impl TransferEngine {
     ///
     /// The supplied S3 client controls retries and timeouts for multipart
     /// requests. Those requests share the engine HTTP concurrency budget.
-    #[cfg(feature = "s3-multipart-resume")]
-    pub fn with_s3_multipart_resume(mut self, resume: crate::S3MultipartResume) -> Result<Self> {
+    pub fn with_s3_multipart_resume(mut self, resume: S3MultipartResume) -> Result<Self> {
         resume.validate(&self.destination)?;
         self.multipart = Some(resume);
         Ok(self)
@@ -210,7 +207,6 @@ impl TransferEngine {
             report,
             tolerate_errors: self.tolerate_errors,
             resume: self.resume,
-            #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };
         for _ in 0..self.config.limits.worker_count() {
