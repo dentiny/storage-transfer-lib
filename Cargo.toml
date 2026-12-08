@@ -12,7 +12,7 @@ categories = ["filesystem", "asynchronous"]
 
 [features]
 default = ["s3"]
-s3 = ["opendal/services-s3", "opendal/http-transport-reqwest", "dep:opendal-http-transport-reqwest", "dep:reqwest"]
+s3 = ["opendal/services-s3", "opendal/http-transport-reqwest"]
 s3-multipart-resume = ["s3", "dep:aws-sdk-s3", "dep:tracing"]
 
 [dependencies]
@@ -21,8 +21,8 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 http = "1.5.0"
 httpdate = "1.0.3"
 opendal = { version = "0.59.5", default-features = false, features = ["executors-tokio", "layers-retry", "layers-timeout"] }
-opendal-http-transport-reqwest = { version = "0.59.5", optional = true }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"], optional = true }
+opendal-http-transport-reqwest = "0.59.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "1.53.3", features = ["sync", "macros", "rt", "fs", "io-util", "time"] }
 tracing = { version = "0.1", optional = true }
 

@@ -11,7 +11,6 @@ mod operator;
 mod producer;
 mod report;
 mod stats;
-#[cfg(feature = "s3")]
 mod transport;
 mod validation;
 mod verify;
@@ -27,5 +26,4 @@ pub use http_limit::HttpConcurrencyLimitLayer;
 pub use multipart::S3MultipartResume;
 pub use producer::BucketProducer;
 pub use stats::TransferStats;
-#[cfg(feature = "s3")]
 pub use transport::{HttpTransportConfig, with_http_transport, with_reqwest_client};

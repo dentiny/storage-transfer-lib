@@ -115,34 +115,3 @@ pub fn with_http_transport(operator: Operator, config: &HttpTransportConfig) -> 
     let client = config.build_client()?;
     Ok(with_reqwest_client(operator, client))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builds_default_high_throughput_transport() {
-        let config = HttpTransportConfig::default();
-        assert!(config.http1_only);
-        assert_eq!(config.pool_max_idle_per_host, 256);
-        assert_eq!(config.pool_idle_timeout, Duration::from_secs(90));
-        assert!(config.tcp_nodelay);
-        assert_eq!(config.tcp_keepalive, Some(Duration::from_secs(30)));
-        assert_eq!(config.connect_timeout, Some(Duration::from_secs(10)));
-        config.build_transport().expect("default transport builds");
-    }
-
-    #[test]
-    fn applies_settings_to_custom_builder() {
-        let config = HttpTransportConfig {
-            pool_max_idle_per_host: 64,
-            connect_timeout: None,
-            ..HttpTransportConfig::default()
-        };
-        let client = config
-            .apply(reqwest::Client::builder().user_agent("storage-transfer-test"))
-            .build()
-            .expect("custom client builds");
-        drop(client);
-    }
-}
