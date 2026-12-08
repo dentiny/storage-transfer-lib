@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    fs::{File, TryLockError},
-    path::{Path, PathBuf},
-};
+use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_s3::{
     Client,
@@ -12,54 +8,83 @@ use aws_sdk_s3::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use opendal::{Metadata, Operator};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tokio::{io::AsyncWriteExt, sync::watch};
+use tokio::sync::watch;
 
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
-    copy::CopyOutcome, verify::verify_existing,
+    copy::CopyOutcome,
+    verify::{existing_metadata, verify_metadata},
 };
 
 const MIB: u64 = 1024 * 1024;
 const MIN_PART_SIZE: u64 = 5 * MIB;
 const MAX_PART_SIZE: u64 = 5 * 1024 * MIB;
 const MAX_PARTS: u64 = 10_000;
-const MARKER: &str = "storage-transfer-upload";
 
-/// Opt-in, restart-safe multipart uploads to an S3-compatible destination.
+/// Resumable multipart uploads to an S3-compatible destination.
 ///
 /// Supply a client for the same endpoint and credentials as the destination
-/// operator, a durable state directory shared by replacement workers, and a
-/// stable scope that identifies both the source and destination storage roots.
-/// The filesystem must support atomic rename and advisory file locking.
+/// operator. New upload IDs and part sizes are logged via `tracing`. On retry,
+/// pass the recorded upload ID (and optionally part size) to list existing
+/// parts on S3 and upload only missing ranges.
 #[derive(Clone)]
 pub struct S3MultipartResume {
     client: Client,
-    state_dir: PathBuf,
-    scope: String,
+    sessions: HashMap<String, ResumeHint>,
+}
+
+#[derive(Clone, Debug)]
+struct ResumeHint {
+    upload_id: String,
+    part_size: Option<u64>,
 }
 
 impl S3MultipartResume {
-    /// The scope must be unique to the endpoint and source root combination.
-    /// Use the same scope and state directory when retrying a transfer.
-    pub fn new(client: Client, state_dir: impl Into<PathBuf>, scope: impl Into<String>) -> Self {
+    pub fn new(client: Client) -> Self {
         Self {
             client,
-            state_dir: state_dir.into(),
-            scope: scope.into(),
+            sessions: HashMap::new(),
         }
+    }
+
+    /// Resume an in-progress multipart upload for `path` using a previously logged `upload_id`.
+    /// The part size is inferred from part 1 if present on S3, or falls back to `TransferConfig`.
+    pub fn with_upload_id(
+        mut self,
+        path: impl Into<String>,
+        upload_id: impl Into<String>,
+    ) -> Self {
+        self.sessions.insert(
+            path.into(),
+            ResumeHint {
+                upload_id: upload_id.into(),
+                part_size: None,
+            },
+        );
+        self
+    }
+
+    /// Resume an in-progress multipart upload for `path` with an explicit `upload_id` and `part_size`.
+    pub fn with_upload(
+        mut self,
+        path: impl Into<String>,
+        upload_id: impl Into<String>,
+        part_size: u64,
+    ) -> Self {
+        self.sessions.insert(
+            path.into(),
+            ResumeHint {
+                upload_id: upload_id.into(),
+                part_size: Some(part_size),
+            },
+        );
+        self
     }
 
     pub(crate) fn validate(&self, destination: &Operator) -> Result<()> {
         if destination.info().scheme() != "s3" {
             return Err(Error::InvalidConfig(
                 "multipart resume requires an S3 destination",
-            ));
-        }
-        if self.scope.trim().is_empty() || self.state_dir.as_os_str().is_empty() {
-            return Err(Error::InvalidConfig(
-                "multipart resume state directory and scope",
             ));
         }
         Ok(())
@@ -79,134 +104,106 @@ impl S3MultipartResume {
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
+        let metadata = source.stat(&task.path).await?;
+        let size = task.metadata.content_length();
+        if !metadata.is_file() || metadata.content_length() != size {
+            return Err(failure("source size changed before copying"));
+        }
+        if let Some(target) = existing_metadata(destination, &task.path).await? {
+            if target.content_length() != size {
+                return Err(Error::ExistingObject {
+                    path: task.path.clone(),
+                    reason: "destination differs from the source".into(),
+                });
+            }
+            verify_metadata(&task.path, &metadata, &target)?;
+            return Ok(CopyOutcome::SkippedExisting);
+        }
+
         let info = destination.info();
         let bucket = info.name();
         let key = format!("{}{}", info.root().trim_start_matches('/'), task.path);
-        let state_key = digest(&(1, &self.scope, &bucket, &key))?;
-        let state = StateFile::lock(&self.state_dir, &state_key).await?;
-        let metadata = source.stat(&task.path).await?;
-        let fingerprint = Fingerprint::new(&metadata, task.metadata.content_length())?;
-        let token = digest(&(&state_key, &fingerprint))?;
+        let max_parts = config.limits.max_parts().get().min(MAX_PARTS);
+        let default_part_size = MIN_PART_SIZE
+            .max((config.chunk_size as u64).min(size))
+            .max(size.div_ceil(max_parts));
         let upload = Upload {
             client: &self.client,
             bucket: &bucket,
             key: &key,
             http,
         };
-        if let Some(head) = upload.head().await? {
-            let same_source = match head.metadata().and_then(|m| m.get(MARKER)) {
-                Some(marker) => marker == &token,
-                None => verify_existing(destination, &task.path, &metadata).await?,
-            };
-            if head.content_length() == Some(fingerprint.size as i64) && same_source {
-                state.remove().await?;
-                return Ok(CopyOutcome::SkippedExisting);
-            }
-            return Err(Error::ExistingObject {
-                path: task.path.clone(),
-                reason: "destination differs from the source".into(),
-            });
-        }
-        let resumed = match state.load().await? {
-            Some(session) => {
-                if session.fingerprint != fingerprint {
-                    return Err(failure("source identity changed since upload started"));
-                }
-                session.validate()?;
-                upload.parts(&session).await?.map(|parts| (session, parts))
-            }
+
+        let resumed = match self.sessions.get(&task.path) {
+            Some(hint) => upload.resume(hint, size, default_part_size).await?,
             None => None,
         };
         let (session, mut completed) = match resumed {
-            Some(resumed) => resumed,
+            Some((session, parts)) => {
+                tracing::info!(
+                    path = %task.path,
+                    bucket = %bucket,
+                    key = %key,
+                    upload_id = %session.upload_id,
+                    part_size = session.part_size,
+                    existing_parts = parts.len(),
+                    "resuming S3 multipart upload"
+                );
+                (session, parts)
+            }
             None => {
-                // New upload, or expired/aborted session after a definite NoSuchUpload.
-                let max_parts = config.limits.max_parts().get().min(MAX_PARTS);
-                let part_size = MIN_PART_SIZE
-                    .max((config.chunk_size as u64).min(fingerprint.size))
-                    .max(fingerprint.size.div_ceil(max_parts));
                 let session = upload
-                    .start(&state, &metadata, fingerprint.clone(), part_size, &token)
+                    .start(&task.path, &metadata, size, default_part_size)
                     .await?;
                 (session, BTreeMap::new())
             }
         };
+
         upload
             .upload_missing(
                 &session,
                 source,
                 &task.path,
+                &metadata,
                 &mut completed,
                 config.limits.write_concurrency(),
                 progress,
             )
             .await?;
-        if Fingerprint::new(&source.stat(&task.path).await?, fingerprint.size)? != fingerprint {
-            return Err(failure("source identity changed while uploading"));
-        }
         upload.complete(&session, completed).await?;
-        state.remove().await?;
         Ok(CopyOutcome::Copied)
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Fingerprint {
-    size: u64,
-    version: Option<String>,
-    etag: Option<String>,
-    modified: Option<String>,
-}
-
-impl Fingerprint {
-    fn new(metadata: &Metadata, expected_size: u64) -> Result<Self> {
-        let value = Self {
-            size: metadata.content_length(),
-            version: metadata
-                .version()
-                .filter(|s| *s != "null")
-                .map(str::to_owned),
-            etag: metadata.etag().map(str::to_owned),
-            modified: metadata.last_modified().map(|t| t.to_string()),
-        };
-        if value.size != expected_size
-            || !metadata.is_file()
-            || (value.version.is_none() && value.etag.is_none() && value.modified.is_none())
-        {
-            return Err(failure(
-                "source must have a stable version, ETag, or modification time and match the manifest size",
-            ));
-        }
-        Ok(value)
-    }
-}
-
-#[derive(Deserialize, Serialize)]
 struct Session {
     upload_id: String,
-    fingerprint: Fingerprint,
+    size: u64,
     part_size: u64,
 }
 
 impl Session {
-    fn validate(&self) -> Result<()> {
-        if self.upload_id.is_empty()
-            || !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&self.part_size)
-            || self.fingerprint.size == 0
-            || self.fingerprint.size.div_ceil(self.part_size) > MAX_PARTS
+    fn new(upload_id: String, size: u64, part_size: u64) -> Result<Self> {
+        if upload_id.is_empty()
+            || !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&part_size)
+            || size == 0
+            || size.div_ceil(part_size) > MAX_PARTS
         {
-            return Err(failure("invalid multipart checkpoint"));
+            return Err(failure("invalid multipart upload parameters"));
         }
-        Ok(())
+        Ok(Self {
+            upload_id,
+            size,
+            part_size,
+        })
     }
 
     fn count(&self) -> i32 {
-        self.fingerprint.size.div_ceil(self.part_size) as i32
+        self.size.div_ceil(self.part_size) as i32
     }
 
     fn range(&self, part: i32) -> std::ops::Range<u64> {
         let start = (part as u64 - 1) * self.part_size;
-        start..(start + self.part_size).min(self.fingerprint.size)
+        start..(start + self.part_size).min(self.size)
     }
 }
 
@@ -218,46 +215,21 @@ struct Upload<'a> {
 }
 
 impl Upload<'_> {
-    async fn head(&self) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>> {
-        let _permit = self.http.acquire().await;
-        match self
-            .client
-            .head_object()
-            .bucket(self.bucket)
-            .key(self.key)
-            .send()
-            .await
-        {
-            Ok(head) => Ok(Some(head)),
-            Err(err)
-                if err
-                    .raw_response()
-                    .is_some_and(|r| r.status().as_u16() == 404) =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(s3_error("HEAD", err)),
-        }
-    }
-
     async fn start(
         &self,
-        state: &StateFile,
+        path: &str,
         metadata: &Metadata,
-        fingerprint: Fingerprint,
+        size: u64,
         part_size: u64,
-        token: &str,
     ) -> Result<Session> {
         if part_size > MAX_PART_SIZE {
             return Err(failure("required part size exceeds the S3 limit"));
         }
-        let mut user_metadata: HashMap<String, String> = metadata
-            .user_metadata()
-            .into_iter()
-            .flatten()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        user_metadata.insert(MARKER.into(), token.into());
+        let user_metadata: Option<HashMap<String, String>> = metadata.user_metadata().map(|m| {
+            m.into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        });
         let response = {
             let _permit = self.http.acquire().await;
             self.client
@@ -268,26 +240,34 @@ impl Upload<'_> {
                 .set_content_encoding(metadata.content_encoding().map(str::to_owned))
                 .set_content_disposition(metadata.content_disposition().map(str::to_owned))
                 .set_cache_control(metadata.cache_control().map(str::to_owned))
-                .set_metadata(Some(user_metadata))
+                .set_metadata(user_metadata)
                 .send()
                 .await
                 .map_err(|e| s3_error("create multipart upload", e))?
         };
-        let session = Session {
-            upload_id: response
-                .upload_id()
-                .ok_or_else(|| failure("S3 omitted the upload ID"))?
-                .to_owned(),
-            fingerprint,
-            part_size,
-        };
-        session.validate()?;
-        state.save(&session).await?;
+        let upload_id = response
+            .upload_id()
+            .ok_or_else(|| failure("S3 omitted the upload ID"))?
+            .to_owned();
+        let session = Session::new(upload_id, size, part_size)?;
+        tracing::info!(
+            path,
+            bucket = self.bucket,
+            key = self.key,
+            upload_id = %session.upload_id,
+            part_size = session.part_size,
+            "started S3 multipart upload"
+        );
         Ok(session)
     }
 
-    async fn parts(&self, session: &Session) -> Result<Option<BTreeMap<i32, String>>> {
-        let mut parts = BTreeMap::new();
+    async fn resume(
+        &self,
+        hint: &ResumeHint,
+        size: u64,
+        default_part_size: u64,
+    ) -> Result<Option<(Session, BTreeMap<i32, String>)>> {
+        let mut raw_parts = Vec::new();
         let mut marker: Option<i32> = None;
         loop {
             let page = {
@@ -296,7 +276,7 @@ impl Upload<'_> {
                     .list_parts()
                     .bucket(self.bucket)
                     .key(self.key)
-                    .upload_id(&session.upload_id)
+                    .upload_id(&hint.upload_id)
                     .set_part_number_marker(marker.map(|n| n.to_string()))
                     .send()
                     .await
@@ -309,23 +289,19 @@ impl Upload<'_> {
             for part in page.parts() {
                 let number = part
                     .part_number()
-                    .filter(|n| (1..=session.count()).contains(n))
-                    .ok_or_else(|| failure("S3 listed an out-of-range part number"))?;
+                    .ok_or_else(|| failure("S3 listed a part without a part number"))?;
                 let etag = part
                     .e_tag()
                     .filter(|e| !e.is_empty())
                     .ok_or_else(|| failure("S3 listed a part without an ETag"))?;
-                let range = session.range(number);
-                if part.size() != Some((range.end - range.start) as i64)
-                    || parts.insert(number, etag.into()).is_some()
-                {
-                    return Err(failure(
-                        "S3 listed duplicate parts or parts with unexpected lengths",
-                    ));
-                }
+                let part_len = part
+                    .size()
+                    .and_then(|s| u64::try_from(s).ok())
+                    .ok_or_else(|| failure("S3 listed a part without a valid length"))?;
+                raw_parts.push((number, etag.to_owned(), part_len));
             }
             if !page.is_truncated().unwrap_or(false) {
-                return Ok(Some(parts));
+                break;
             }
             let next = page
                 .next_part_number_marker()
@@ -334,13 +310,39 @@ impl Upload<'_> {
                 .ok_or_else(|| failure("invalid S3 ListParts pagination marker"))?;
             marker = Some(next);
         }
+
+        let part_size = hint
+            .part_size
+            .or_else(|| {
+                raw_parts
+                    .iter()
+                    .find(|(n, _, _)| *n == 1)
+                    .map(|(_, _, len)| *len)
+            })
+            .unwrap_or(default_part_size);
+        let session = Session::new(hint.upload_id.clone(), size, part_size)?;
+        let mut parts = BTreeMap::new();
+        for (number, etag, part_len) in raw_parts {
+            if !(1..=session.count()).contains(&number) {
+                return Err(failure("S3 listed an out-of-range part number"));
+            }
+            let range = session.range(number);
+            if part_len != range.end - range.start || parts.insert(number, etag).is_some() {
+                return Err(failure(
+                    "S3 listed duplicate parts or parts with unexpected lengths",
+                ));
+            }
+        }
+        Ok(Some((session, parts)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_missing(
         &self,
         session: &Session,
         source: &Operator,
         path: &str,
+        metadata: &Metadata,
         completed: &mut BTreeMap<i32, String>,
         concurrency: usize,
         progress: &watch::Sender<TransferProgress>,
@@ -351,10 +353,10 @@ impl Upload<'_> {
             .into_iter();
         let mut in_flight = FuturesUnordered::new();
         for number in pending.by_ref().take(concurrency) {
-            in_flight.push(self.part(session, source, path, number, progress));
+            in_flight.push(self.part(session, source, path, metadata, number, progress));
         }
-        // Drain in-flight writes on failure while holding the lease. Remote
-        // parts survive so the replacement worker can reconcile them.
+        // Drain in-flight writes on failure without aborting the multipart upload
+        // so uploaded parts can be reused on retry.
         let mut error = None;
         while let Some(result) = in_flight.next().await {
             match result {
@@ -363,7 +365,7 @@ impl Upload<'_> {
                     if error.is_none()
                         && let Some(number) = pending.next()
                     {
-                        in_flight.push(self.part(session, source, path, number, progress));
+                        in_flight.push(self.part(session, source, path, metadata, number, progress));
                     }
                 }
                 Err(err) => {
@@ -382,6 +384,7 @@ impl Upload<'_> {
         session: &Session,
         source: &Operator,
         path: &str,
+        metadata: &Metadata,
         number: i32,
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<(i32, String)> {
@@ -390,12 +393,12 @@ impl Upload<'_> {
         let mut read = source.read_with(path).range(range);
         let cap = source.info().capability();
         if cap.read_with_version
-            && let Some(version) = session.fingerprint.version.as_deref()
+            && let Some(version) = metadata.version().filter(|s| *s != "null")
         {
             read = read.version(version);
         }
         if cap.read_with_if_match
-            && let Some(etag) = session.fingerprint.etag.as_deref()
+            && let Some(etag) = metadata.etag()
         {
             read = read.if_match(etag);
         }
@@ -447,88 +450,8 @@ impl Upload<'_> {
     }
 }
 
-struct StateFile {
-    _lease: File,
-    path: PathBuf,
-}
-
-impl StateFile {
-    async fn lock(dir: &Path, id: &str) -> Result<Self> {
-        tokio::fs::create_dir_all(dir).await.map_err(state_error)?;
-        let lease = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(format!("{id}.lock")))
-            .await
-            .map_err(state_error)?
-            .into_std()
-            .await;
-        match lease.try_lock() {
-            Ok(()) => Ok(Self {
-                _lease: lease,
-                path: dir.join(format!("{id}.json")),
-            }),
-            Err(TryLockError::WouldBlock) => {
-                Err(failure("multipart upload already has an active worker"))
-            }
-            Err(TryLockError::Error(error)) => Err(state_error(error)),
-        }
-    }
-
-    async fn load(&self) -> Result<Option<Session>> {
-        match tokio::fs::read(&self.path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| failure(&format!("invalid multipart state: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(state_error(e)),
-        }
-    }
-
-    async fn save(&self, session: &Session) -> Result<()> {
-        let bytes = serde_json::to_vec(session)
-            .map_err(|e| failure(&format!("multipart state encoding: {e}")))?;
-        let temporary = self.path.with_extension("tmp");
-        let mut file = tokio::fs::File::create(&temporary)
-            .await
-            .map_err(state_error)?;
-        file.write_all(&bytes).await.map_err(state_error)?;
-        file.sync_all().await.map_err(state_error)?;
-        drop(file);
-        tokio::fs::rename(&temporary, &self.path)
-            .await
-            .map_err(state_error)?;
-        tokio::fs::File::open(self.path.parent().expect("state path has parent"))
-            .await
-            .map_err(state_error)?
-            .sync_all()
-            .await
-            .map_err(state_error)
-    }
-
-    async fn remove(&self) -> Result<()> {
-        match tokio::fs::remove_file(&self.path).await {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result.map_err(state_error),
-        }
-    }
-}
-
-fn digest(value: &impl Serialize) -> Result<String> {
-    let bytes =
-        serde_json::to_vec(value).map_err(|e| failure(&format!("multipart key encoding: {e}")))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
 fn failure(message: &str) -> Error {
     opendal::Error::new(opendal::ErrorKind::Unexpected, message).into()
-}
-
-fn state_error(error: std::io::Error) -> Error {
-    opendal::Error::new(opendal::ErrorKind::Unexpected, "multipart state I/O failed")
-        .set_source(error)
-        .into()
 }
 
 fn error_code<E: ProvideErrorMetadata, R>(err: &SdkError<E, R>) -> Option<&str> {

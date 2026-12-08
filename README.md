@@ -116,40 +116,37 @@ destination bucket as the OpenDAL destination.
 ```rust,ignore
 use storage_transfer_lib::{S3MultipartResume, TransferEngine};
 
-let resume = S3MultipartResume::new(
-    s3_client,
-    "/mnt/shared-transfer-state",
-    "my-source-root-to-my-destination-endpoint",
-);
+// First attempt: new upload_id and part_size are logged via `tracing`.
+let resume = S3MultipartResume::new(s3_client);
+
+// Retry: pass the logged upload_id (and optionally part_size) to resume via ListParts.
+let resume = S3MultipartResume::new(s3_client)
+    .with_upload_id("large.bin", "previous-upload-id");
+// Or with an explicit part size:
+// .with_upload("large.bin", "previous-upload-id", part_size);
+
 let mut engine = TransferEngine::new(source, destination, config)?
     .with_verify_existing()?
     .with_s3_multipart_resume(resume)?;
 let progress = engine.run_tasks(manifest).await?;
 ```
 
-Use the same scope and state directory on every retry. The state directory
-must support cross-process advisory locks and atomic rename. For Kubernetes,
-use a persistent shared mount with working cross-node locks. Keep the source
-immutable during and between attempts. The engine verifies source size and
-available version, ETag, and modification time before reusing a session and
-again before completion. A changed source or an invalid part listing stops the
-copy. Keep the state directory outside the source tree.
+For objects larger than 5 MiB, the engine logs the server-assigned `upload_id`
+and `part_size` via `tracing` before uploading parts. Failed attempts do not
+abort the multipart upload so uploaded parts remain available on S3.
 
-For a large object, the engine stores the server-assigned upload ID and part
-size before sending parts. A retry lists the parts on the destination and only
-reads and uploads missing ranges. Known expired sessions can be recreated.
-Failed attempts leave the session available for retry. Configure the bucket's
-incomplete multipart lifecycle for abandoned sessions, allowing enough time
-for retries. The server must support conditional completion (`If-None-Match:
-*`) to enforce create-only writes. Verify that it enforces the condition
-before using this option on a compatible service.
+On retry, supplying the `upload_id` causes the engine to call paginated
+`ListParts` on S3 and only read and upload missing ranges. If `part_size` is
+omitted, it is inferred from part 1 when present, or falls back to the
+configured chunk size. Expired sessions (`NoSuchUpload`) automatically start a
+new upload. Configure the bucket's incomplete multipart lifecycle for abandoned
+sessions. The server must support conditional completion (`If-None-Match: *`)
+to enforce create-only writes.
 
 Part uploads use the configured per-object write concurrency and share the
 engine's global HTTP request budget. Configure multipart request retry and
-timeout policies on the supplied S3 client. Each active part buffers its range
-in memory. A destination object is counted as copied only after completion.
-Objects at or below 5 MiB, or transfers without `with_s3_multipart_resume`, use
-the regular transfer path. An existing checkpoint retains its original part size.
+timeout policies on the supplied S3 client. Objects at or below 5 MiB use the
+regular transfer path.
 
 ## Copy local folders
 

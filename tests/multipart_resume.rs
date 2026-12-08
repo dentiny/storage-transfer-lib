@@ -3,7 +3,6 @@ use std::{
     convert::Infallible,
     pin::Pin,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
 };
 
 use aws_sdk_s3::config::{
@@ -34,7 +33,6 @@ struct Bucket {
     initiated: usize,
     writes: Vec<i32>,
     uploaded: BTreeMap<i32, Vec<u8>>,
-    upload_marker: String,
     committed: Option<Vec<u8>>,
     expire_on_list: bool,
     lose_complete_response: bool,
@@ -76,7 +74,6 @@ async fn handle(
         (Method::HEAD, _, _) => match &s.committed {
             Some(bytes) => Response::builder()
                 .header("content-length", bytes.len())
-                .header("x-amz-meta-storage-transfer-upload", &s.upload_marker)
                 .body(String::new())
                 .unwrap(),
             None => Response::builder()
@@ -86,10 +83,6 @@ async fn handle(
         },
         (Method::POST, None, _) if query.contains_key("uploads") => {
             s.initiated += 1;
-            s.upload_marker = req.headers["x-amz-meta-storage-transfer-upload"]
-                .to_str()
-                .unwrap()
-                .to_owned();
             ok(format!(
                 "<InitiateMultipartUploadResult><UploadId>upload-{}</UploadId></InitiateMultipartUploadResult>",
                 s.initiated
@@ -136,7 +129,10 @@ async fn handle(
             assert_eq!(req.headers["if-none-match"], "*");
             assert!(s.committed.is_none());
             let xml = String::from_utf8(content).unwrap();
-            assert!(xml.contains("<PartNumber>1</PartNumber>") && xml.contains("<PartNumber>2</PartNumber>"));
+            assert!(
+                xml.contains("<PartNumber>1</PartNumber>")
+                    && xml.contains("<PartNumber>2</PartNumber>")
+            );
             s.committed = Some(s.uploaded.values().flatten().copied().collect());
             if s.lose_complete_response {
                 err(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
@@ -155,7 +151,6 @@ struct Fixture {
     endpoint: String,
     bucket: Arc<Mutex<Bucket>>,
     input: tempfile::TempDir,
-    state: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -181,18 +176,16 @@ impl Fixture {
             }
         });
         let input = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
         std::fs::write(input.path().join("large"), data).unwrap();
         Self {
             _server,
             endpoint,
             bucket,
             input,
-            state,
         }
     }
 
-    async fn run(&self) -> TransferResult<TransferProgress> {
+    async fn run(&self, upload_id: Option<&str>) -> TransferResult<TransferProgress> {
         let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
             S3::default()
@@ -217,6 +210,10 @@ impl Fixture {
                 .retry_config(RetryConfig::disabled())
                 .build(),
         );
+        let mut resume = S3MultipartResume::new(client);
+        if let Some(id) = upload_id {
+            resume = resume.with_upload_id("large", id);
+        }
         let config = TransferConfig {
             chunk_size: PART,
             ..TransferConfig::default()
@@ -227,7 +224,7 @@ impl Fixture {
         };
         TransferEngine::new(source, destination, config)
             .unwrap()
-            .with_s3_multipart_resume(S3MultipartResume::new(client, self.state.path(), "fixture"))
+            .with_s3_multipart_resume(resume)
             .unwrap()
             .run_tasks(vec![task])
             .await
@@ -235,20 +232,27 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn reuses_committed_parts_after_worker_replacement() {
+async fn reuses_committed_parts_from_upload_id() {
     let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
     let fixture = Fixture::new(Bucket::default(), &data).await;
-    assert!(fixture.run().await.unwrap_err().to_string().contains("SlowDown"));
+    assert!(
+        fixture
+            .run(None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("SlowDown")
+    );
     {
         let mut s = fixture.bucket.lock().unwrap();
         assert_eq!(s.writes, [1, 2]);
         assert_eq!(s.uploaded.len(), 1);
         s.allow_second = true;
     }
-    let progress = fixture.run().await.unwrap();
+    let progress = fixture.run(Some("upload-1")).await.unwrap();
     assert_eq!(progress.read_bytes, 17);
     assert_eq!(progress.copied_bytes, SIZE as u64);
-    assert_eq!(fixture.run().await.unwrap().read_bytes, 0);
+    assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, 0);
 
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.writes, [1, 2, 2]);
@@ -257,38 +261,15 @@ async fn reuses_committed_parts_after_worker_replacement() {
 }
 
 #[tokio::test]
-async fn refuses_to_reuse_parts_after_source_changes() {
-    let fixture = Fixture::new(Bucket::default(), &vec![1; SIZE]).await;
-    let path = fixture.input.path().join("large");
-    assert!(fixture.run().await.is_err());
-    std::fs::write(&path, vec![2; SIZE]).unwrap();
-    std::fs::File::open(&path)
-        .unwrap()
-        .set_modified(SystemTime::now() + Duration::from_secs(60))
-        .unwrap();
-    assert!(
-        fixture
-            .run()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("source identity changed")
-    );
-    let s = fixture.bucket.lock().unwrap();
-    assert_eq!(s.writes, [1, 2]);
-    assert!(s.committed.is_none());
-}
-
-#[tokio::test]
-async fn starts_new_upload_only_when_old_session_is_gone() {
+async fn starts_new_upload_when_old_session_is_gone() {
     let fixture = Fixture::new(Bucket::default(), &vec![42; SIZE]).await;
-    assert!(fixture.run().await.is_err());
+    assert!(fixture.run(None).await.is_err());
     {
         let mut s = fixture.bucket.lock().unwrap();
         s.allow_second = true;
         s.expire_on_list = true;
     }
-    assert_eq!(fixture.run().await.unwrap().read_bytes, SIZE as u64);
+    assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, SIZE as u64);
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.initiated, 2);
     assert_eq!(s.writes, [1, 2, 1, 2]);
@@ -305,8 +286,8 @@ async fn recognizes_completion_when_response_is_lost() {
         &vec![9; SIZE],
     )
     .await;
-    assert!(fixture.run().await.is_err());
+    assert!(fixture.run(None).await.is_err());
     assert!(fixture.bucket.lock().unwrap().committed.is_some());
-    assert_eq!(fixture.run().await.unwrap().read_bytes, 0);
+    assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, 0);
     assert_eq!(fixture.bucket.lock().unwrap().writes, [1, 2]);
 }
