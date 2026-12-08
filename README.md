@@ -107,6 +107,50 @@ stat without reading object bodies. Skipped objects are reported as
 Writes remain create-only. The same check applies if a concurrent writer
 creates the object before the conditional write finishes.
 
+## Resume an interrupted S3 multipart upload
+
+Enable the optional `s3-multipart-resume` feature to reuse uploaded parts
+after a process restart. Pass an AWS SDK for Rust S3 client configured for the
+same endpoint, region, and destination bucket as the OpenDAL destination.
+
+```rust,ignore
+use storage_transfer_lib::{S3MultipartResume, TransferEngine};
+
+let resume = S3MultipartResume::new(
+    s3_client,
+    "/mnt/shared-transfer-state",
+    "my-source-root-to-my-destination-endpoint",
+);
+let mut engine = TransferEngine::new(source, destination, config)?
+    .with_verify_existing()?
+    .with_s3_multipart_resume(resume)?;
+let progress = engine.run_tasks(manifest).await?;
+```
+
+Use the same scope and state directory on every retry. The state directory
+must support cross-process advisory locks and atomic rename. For Kubernetes,
+use a persistent shared mount with working cross-node locks. Keep the source
+immutable during and between attempts. The engine verifies source size and
+available version, ETag, and modification time before reusing a session and
+again before completion. A changed source or an invalid part listing stops the
+copy. Keep the state directory outside the source tree.
+
+For a large object, the engine stores the server-assigned upload ID and part
+size before sending parts. A retry lists the parts on the destination and only
+reads and uploads missing ranges. Known expired sessions can be recreated.
+Failed attempts leave the session available for retry. Configure the bucket's
+incomplete multipart lifecycle for abandoned sessions, allowing enough time
+for retries. The server must support conditional completion (`If-None-Match:
+*`) to enforce create-only writes. Verify that it enforces the condition
+before using this option on a compatible service.
+
+Part uploads use the configured per-object write concurrency and share the
+engine's global HTTP request budget. Configure multipart request retry and
+timeout policies on the supplied S3 client. Each active part buffers its range
+in memory. A destination object is counted as copied only after completion.
+Operators without this feature, and objects at or below 5 MiB, use the
+regular transfer path. An existing checkpoint retains its original part size.
+
 ## Copy local folders
 
 For local-only applications, set `default-features = false` on both this library

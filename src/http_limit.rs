@@ -35,6 +35,20 @@ impl HttpConcurrencyLimitLayer {
         self
     }
 
+    #[cfg(feature = "s3-multipart-resume")]
+    pub(crate) async fn acquire(&self) -> (tokio::sync::SemaphorePermit<'_>, Option<Activity>) {
+        let permit = self
+            .semaphore
+            .acquire()
+            .await
+            .expect("private semaphore is never closed");
+        let activity = self
+            .stats
+            .as_ref()
+            .map(|stats| stats.track(|s| &mut s.ongoing_http_requests));
+        (permit, activity)
+    }
+
     pub fn wrap(&self, inner: HttpTransporter) -> HttpTransporter {
         HttpTransporter::new(LimitedTransport {
             inner,
