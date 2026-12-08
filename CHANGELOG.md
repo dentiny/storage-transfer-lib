@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.11
+
+- Add opt-in `s3-multipart-resume` feature with `S3MultipartResume` and `TransferEngine::with_s3_multipart_resume()` to resume interrupted S3 multipart uploads via `ListParts` using logged upload IDs. (#51)
+
 ## 0.3.10
 
 - Preserve per-object audit reports for explicit manifests with `TransferEngine::run_tasks_with_report()`.
