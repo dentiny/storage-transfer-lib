@@ -109,9 +109,9 @@ creates the object before the conditional write finishes.
 
 ## Resume an interrupted S3 multipart upload
 
-Use `S3MultipartResume` to reuse uploaded parts after a process restart. Pass an
-AWS SDK for Rust S3 client configured for the same endpoint, region, and
-destination bucket as the OpenDAL destination.
+Enable the optional `s3-multipart-resume` feature to reuse uploaded parts after
+a process restart. Pass an AWS SDK for Rust S3 client configured for the same
+endpoint, region, and destination bucket as the OpenDAL destination.
 
 ```rust,ignore
 use storage_transfer_lib::{S3MultipartResume, TransferEngine};

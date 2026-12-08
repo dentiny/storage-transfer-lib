@@ -1,3 +1,5 @@
+#![cfg(feature = "s3-multipart-resume")]
+
 use std::{
     collections::BTreeMap,
     convert::Infallible,

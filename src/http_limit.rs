@@ -35,6 +35,7 @@ impl HttpConcurrencyLimitLayer {
         self
     }
 
+    #[cfg(feature = "s3-multipart-resume")]
     pub(crate) async fn acquire(&self) -> (tokio::sync::SemaphorePermit<'_>, Option<Activity>) {
         let permit = self
             .semaphore

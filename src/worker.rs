@@ -7,10 +7,9 @@ use crate::copy::{CopyOutcome, copy_prepared};
 use crate::report::Report;
 use crate::stats::Stats;
 
-use crate::{
-    HttpConcurrencyLimitLayer, ObjectTask, Result, S3MultipartResume, TransferConfig,
-    TransferProgress,
-};
+#[cfg(feature = "s3-multipart-resume")]
+use crate::{HttpConcurrencyLimitLayer, S3MultipartResume};
+use crate::{ObjectTask, Result, TransferConfig, TransferProgress};
 
 #[derive(Clone)]
 pub(crate) struct CopyWorker {
@@ -23,11 +22,13 @@ pub(crate) struct CopyWorker {
     pub report: Option<Report>,
     pub tolerate_errors: bool,
     pub resume: bool,
+    #[cfg(feature = "s3-multipart-resume")]
     pub multipart: Option<(S3MultipartResume, HttpConcurrencyLimitLayer)>,
 }
 
 impl CopyWorker {
     async fn copy(&self, task: &ObjectTask) -> Result<CopyOutcome> {
+        #[cfg(feature = "s3-multipart-resume")]
         if let Some((resume, http)) = &self.multipart
             && resume.covers(task)
         {
