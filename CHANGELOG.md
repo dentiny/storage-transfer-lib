@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.13
+
+- Add `HttpTransportConfig`, `with_http_transport()`, and `with_reqwest_client()` to configure HTTP/1.1 keep-alive connection pools for high-BDP WAN S3 transfers and avoid HTTP/2 single-connection multiplexing bottlenecks. (#52)
+
 ## 0.3.12
 
 - Include the transfer phase in OpenDAL copy errors to identify failures during source reads, destination writes, and writer close.
