@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.12
+
 - Include the transfer phase in OpenDAL copy errors to identify failures during source reads, destination writes, and writer close.
 
 ## 0.3.11
