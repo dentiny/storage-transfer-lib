@@ -2619,6 +2619,8 @@ dependencies = [
  "hyper-util",
  "more-asserts",
  "opendal",
+ "opendal-http-transport-reqwest",
+ "reqwest",
  "s3s",
  "s3s-fs",
  "serde",
