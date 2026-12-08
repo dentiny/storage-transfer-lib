@@ -187,8 +187,23 @@ impl TransferEngine {
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
         let layer = self.http_limit.clone().with_stats(stats.clone());
+        let total_http = self.config.limits.max_ongoing_http_requests();
+        // When the HTTP budget is large enough, reserve a slice of permits so
+        // fast destination writes are never starved in FIFO order behind slow
+        // WAN source reads, while still enforcing the single shared HTTP limit.
+        let source_layer = if total_http >= 4 {
+            let write_reserve = self
+                .config
+                .limits
+                .write_concurrency()
+                .min(total_http / 4)
+                .max(1);
+            layer.with_side_cap(total_http - write_reserve)
+        } else {
+            layer.clone()
+        };
         let source = with_policies(
-            self.source.operator().clone().layer(layer.clone()),
+            self.source.operator().clone().layer(source_layer),
             &self.config,
         );
         let destination =

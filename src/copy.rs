@@ -1,7 +1,8 @@
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use opendal::options::{ReaderOptions, WriteOptions};
 use opendal::{Buffer, Capability, ErrorKind, Metadata, Operator, Writer};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy, validate_source_size};
@@ -53,13 +54,27 @@ pub(crate) async fn copy_prepared(
         verify_metadata(&task.path, &metadata, &target)?;
         return Ok(CopyOutcome::SkippedExisting);
     }
+    let pipeline = size > config.chunk_size as u64;
+    // When pipelining multi-chunk objects, split the caller's prefetch budget
+    // between OpenDAL's ChunkedReader and the decoupled reader->writer channel
+    // so peak buffered chunks remain bounded while reads never stall on writes.
+    let (reader_prefetch, channel_capacity) = if pipeline {
+        if config.read.prefetch > 0 {
+            let channel = (config.read.prefetch / 2).max(1);
+            (config.read.prefetch - channel, channel)
+        } else {
+            (0, 1)
+        }
+    } else {
+        (config.read.prefetch, 0)
+    };
     let reader = source
         .reader_options(
             &task.path,
             ReaderOptions {
                 chunk: Some(config.chunk_size),
                 concurrent: config.read.concurrency,
-                prefetch: config.read.prefetch,
+                prefetch: reader_prefetch,
                 ..Default::default()
             },
         )
@@ -85,8 +100,23 @@ pub(crate) async fn copy_prepared(
         concurrent: config.limits.write_concurrency(),
         ..write_options(&metadata, destination.info().capability(), write_chunk_size)
     };
-    let data = stream::iter(first.map(Ok)).chain(stream);
-    match write_object(destination, task, write, data, progress).await {
+    let write_result = if pipeline && first.is_some() {
+        let (tx, rx) = mpsc::channel(channel_capacity);
+        let reader_task = tokio::spawn(async move {
+            while let Some(item) = stream.next().await {
+                if tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let _guard = AbortOnDrop(reader_task);
+        let data = stream::iter(first.map(Ok)).chain(ChannelStream(rx));
+        write_object(destination, task, write, data, progress).await
+    } else {
+        let data = stream::iter(first.map(Ok)).chain(stream);
+        write_object(destination, task, write, data, progress).await
+    };
+    match write_result {
         Ok(()) => Ok(CopyOutcome::Copied),
         Err(Error::Storage(error))
             if resume
@@ -154,6 +184,27 @@ async fn write_data(
 async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     let _ = writer.abort().await;
     Err(original)
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ChannelStream<T>(mpsc::Receiver<T>);
+
+impl<T> Stream for ChannelStream<T> {
+    type Item = T;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
 }
 
 fn write_options(metadata: &Metadata, capability: Capability, chunk_size: usize) -> WriteOptions {

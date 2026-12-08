@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use aws_sdk_s3::{
     Client,
@@ -7,7 +7,7 @@ use aws_sdk_s3::{
     types::{CompletedMultipartUpload, CompletedPart},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use opendal::{Metadata, Operator};
+use opendal::{Buffer, Metadata, Operator};
 use tokio::sync::watch;
 
 use crate::{
@@ -104,12 +104,15 @@ impl S3MultipartResume {
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
-        let metadata = source.stat(&task.path).await?;
+        let (metadata, existing) = tokio::try_join!(
+            async { source.stat(&task.path).await.map_err(Error::from) },
+            existing_metadata(destination, &task.path),
+        )?;
         let size = task.metadata.content_length();
         if !metadata.is_file() || metadata.content_length() != size {
             return Err(failure("source size changed before copying"));
         }
-        if let Some(target) = existing_metadata(destination, &task.path).await? {
+        if let Some(target) = existing {
             if target.content_length() != size {
                 return Err(Error::ExistingObject {
                     path: task.path.clone(),
@@ -166,6 +169,8 @@ impl S3MultipartResume {
                 &task.path,
                 &metadata,
                 &mut completed,
+                config.read.concurrency,
+                config.read.prefetch,
                 config.limits.write_concurrency(),
                 progress,
             )
@@ -344,32 +349,74 @@ impl Upload<'_> {
         path: &str,
         metadata: &Metadata,
         completed: &mut BTreeMap<i32, String>,
-        concurrency: usize,
+        read_concurrency: usize,
+        read_prefetch: usize,
+        write_concurrency: usize,
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<()> {
         let mut pending = (1..=session.count())
             .filter(|n| !completed.contains_key(n))
             .collect::<Vec<_>>()
             .into_iter();
-        let mut in_flight = FuturesUnordered::new();
-        for number in pending.by_ref().take(concurrency) {
-            in_flight.push(self.part(session, source, path, metadata, number, progress));
+        let read_limit = read_concurrency.max(write_concurrency);
+        let max_buffered = read_prefetch.max(write_concurrency);
+        let mut reads = FuturesUnordered::new();
+        let mut writes = FuturesUnordered::new();
+        let mut ready: VecDeque<(i32, Buffer)> = VecDeque::new();
+        let mut error = None;
+
+        // Fill initial read pipeline so WAN reads overlap with destination uploads.
+        while reads.len() < read_limit
+            && let Some(number) = pending.next()
+        {
+            reads.push(self.read_part(session, source, path, metadata, number, progress));
         }
+
         // Drain in-flight writes on failure without aborting the multipart upload
         // so uploaded parts can be reused on retry.
-        let mut error = None;
-        while let Some(result) = in_flight.next().await {
-            match result {
-                Ok((number, etag)) => {
-                    completed.insert(number, etag);
-                    if error.is_none()
-                        && let Some(number) = pending.next()
-                    {
-                        in_flight.push(self.part(session, source, path, metadata, number, progress));
+        while !reads.is_empty() || !writes.is_empty() {
+            tokio::select! {
+                Some(result) = reads.next(), if !reads.is_empty() => {
+                    match result {
+                        Ok((number, buffer)) => {
+                            if error.is_none() {
+                                if writes.len() < write_concurrency {
+                                    writes.push(self.write_part(session, number, buffer));
+                                } else {
+                                    ready.push_back((number, buffer));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            error.get_or_insert(err);
+                            ready.clear();
+                        }
                     }
                 }
-                Err(err) => {
-                    error.get_or_insert(err);
+                Some(result) = writes.next(), if !writes.is_empty() => {
+                    match result {
+                        Ok((number, etag)) => {
+                            completed.insert(number, etag);
+                            if error.is_none()
+                                && let Some((next_num, next_buf)) = ready.pop_front()
+                            {
+                                writes.push(self.write_part(session, next_num, next_buf));
+                            }
+                        }
+                        Err(err) => {
+                            error.get_or_insert(err);
+                            ready.clear();
+                        }
+                    }
+                }
+            }
+
+            if error.is_none() {
+                while reads.len() < read_limit
+                    && ready.len() + reads.len() < read_limit + max_buffered
+                    && let Some(number) = pending.next()
+                {
+                    reads.push(self.read_part(session, source, path, metadata, number, progress));
                 }
             }
         }
@@ -379,7 +426,7 @@ impl Upload<'_> {
         }
     }
 
-    async fn part(
+    async fn read_part(
         &self,
         session: &Session,
         source: &Operator,
@@ -387,7 +434,7 @@ impl Upload<'_> {
         metadata: &Metadata,
         number: i32,
         progress: &watch::Sender<TransferProgress>,
-    ) -> Result<(i32, String)> {
+    ) -> Result<(i32, Buffer)> {
         let range = session.range(number);
         let length = range.end - range.start;
         let mut read = source.read_with(path).range(range);
@@ -407,6 +454,15 @@ impl Upload<'_> {
             return Err(failure("source returned a short part"));
         }
         progress.send_modify(|p| p.read_bytes += length);
+        Ok((number, buffer))
+    }
+
+    async fn write_part(
+        &self,
+        session: &Session,
+        number: i32,
+        buffer: Buffer,
+    ) -> Result<(i32, String)> {
         let _permit = self.http.acquire().await;
         let response = self
             .client

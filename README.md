@@ -279,10 +279,12 @@ continue while the destination writes earlier chunks. `read.concurrency` must be
 positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
 concurrent reads (`read.concurrency > 1`). Source reads and destination writes
 still share `limits.max_ongoing_http_requests()`; per-object read concurrency
-cannot bypass that limit. Use `limits.with_write_concurrency(2)?` to allow two
-parts to upload concurrently per object. Memory use grows with the number of
-active objects, `chunk_size`, and `read.concurrency + read.prefetch`, plus
-buffers held by the copy and writer.
+cannot bypass that limit. Use `limits.with_copy_concurrency(128)?` to tune
+simultaneous object-copy workers (defaults to `max_ongoing_http_requests.min(64)`,
+capped by `max_ongoing_http_requests`) and `limits.with_write_concurrency(2)?` to
+allow two parts to upload concurrently per object. Memory use grows with the
+number of active objects, `chunk_size`, and `read.concurrency + read.prefetch`,
+plus buffers held by the copy and writer.
 
 ### High-BDP WAN HTTP transport
 

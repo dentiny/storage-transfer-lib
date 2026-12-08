@@ -4,14 +4,16 @@ use std::sync::Arc;
 use opendal::Operator;
 use serde::Serialize;
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
 
 use crate::copy::CopyOutcome;
 use crate::{Error, ObjectTask, Result, TransferProgress};
 
+const REPORT_BUFFER_CAPACITY: usize = 64 * 1024;
+
 #[derive(Clone)]
-pub(crate) struct Report(Arc<Mutex<File>>);
+pub(crate) struct Report(Arc<Mutex<BufWriter<File>>>);
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -42,7 +44,10 @@ impl Report {
             .open(path)
             .await
             .map_err(Error::Report)?;
-        Ok(Self(Arc::new(Mutex::new(file))))
+        Ok(Self(Arc::new(Mutex::new(BufWriter::with_capacity(
+            REPORT_BUFFER_CAPACITY,
+            file,
+        )))))
     }
 
     pub async fn object(
@@ -72,7 +77,7 @@ impl Report {
         progress: TransferProgress,
         result: &Result<TransferProgress>,
     ) -> Result<()> {
-        self.append(&Record::Finished {
+        self.append_and_flush(&Record::Finished {
             progress,
             error: result.as_ref().err().map(ToString::to_string),
         })
@@ -88,6 +93,14 @@ impl Report {
     }
 
     async fn append(&self, record: &Record<'_>) -> Result<()> {
+        let mut bytes = serde_json::to_vec(record)
+            .map_err(|error| Error::Report(std::io::Error::other(error)))?;
+        bytes.push(b'\n');
+        let mut file = self.0.lock().await;
+        file.write_all(&bytes).await.map_err(Error::Report)
+    }
+
+    async fn append_and_flush(&self, record: &Record<'_>) -> Result<()> {
         let mut bytes = serde_json::to_vec(record)
             .map_err(|error| Error::Report(std::io::Error::other(error)))?;
         bytes.push(b'\n');

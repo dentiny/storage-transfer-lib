@@ -576,3 +576,28 @@ async fn rejects_invalid_chunk_sizes_and_excess_object_size_before_io() {
         Err(Error::Unsupported(_))
     ));
 }
+
+#[tokio::test]
+async fn high_copy_concurrency_and_write_headroom_respect_shared_http_limit() {
+    let sizes = vec![17; 80];
+    let bucket = TestBucket::new(&sizes, Fault::None);
+    let limits = TransferLimits::new(128, 64)
+        .unwrap()
+        .with_copy_concurrency(64)
+        .unwrap()
+        .with_write_concurrency(4)
+        .unwrap();
+    let config = TransferConfig {
+        limits,
+        read: ReadConfig {
+            concurrency: 8,
+            prefetch: 4,
+        },
+        ..TransferConfig::default()
+    };
+    let mut engine = bucket.engine_with_config(config);
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 80);
+    assert_eq!(summary.copied_bytes, 80 * 17);
+    bucket.assert_completed(64);
+}
