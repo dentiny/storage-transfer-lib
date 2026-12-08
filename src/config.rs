@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 const MAX_LIST_PAGE_SIZE: usize = 1000;
 const DEFAULT_LIST_CONCURRENCY: usize = 128;
-const MAX_COPY_WORKERS: usize = 32;
+const DEFAULT_COPY_CONCURRENCY: usize = 64;
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_PARTS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
 
@@ -23,6 +23,7 @@ pub struct TransferLimits {
     max_queued_objects: NonZeroUsize,
     max_ongoing_http_requests: NonZeroUsize,
     list_concurrency: NonZeroUsize,
+    copy_concurrency: Option<NonZeroUsize>,
     write_concurrency: NonZeroUsize,
     max_parts: NonZeroU64,
     flat_s3_listing: bool,
@@ -37,6 +38,7 @@ impl TransferLimits {
                 max_ongoing_http_requests,
             )?,
             list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
+            copy_concurrency: None,
             write_concurrency: NonZeroUsize::MIN,
             max_parts: DEFAULT_MAX_PARTS,
             flat_s3_listing: false,
@@ -56,6 +58,31 @@ impl TransferLimits {
     /// Maximum simultaneous directory-list tasks.
     pub fn list_concurrency(self) -> usize {
         self.list_concurrency.get()
+    }
+
+    /// Set the maximum simultaneous object-copy worker tasks.
+    ///
+    /// By default this is `max_ongoing_http_requests.min(64)`. Increasing this
+    /// up to `max_ongoing_http_requests` improves throughput for small and
+    /// medium objects over high-latency WAN links.
+    ///
+    /// # Errors
+    /// Returns an error for zero or values above Tokio's semaphore limit.
+    pub fn with_copy_concurrency(mut self, concurrency: usize) -> Result<Self> {
+        self.copy_concurrency = Some(
+            validate_limit("copy_concurrency", concurrency)?.min(self.max_ongoing_http_requests),
+        );
+        Ok(self)
+    }
+
+    /// Maximum simultaneous object-copy worker tasks.
+    pub fn copy_concurrency(self) -> usize {
+        self.copy_concurrency
+            .map(NonZeroUsize::get)
+            .unwrap_or_else(|| {
+                self.max_ongoing_http_requests()
+                    .min(DEFAULT_COPY_CONCURRENCY)
+            })
     }
 
     /// Set the maximum concurrent writes per object (one by default).
@@ -109,7 +136,7 @@ impl TransferLimits {
     }
 
     pub(crate) fn worker_count(self) -> usize {
-        self.max_ongoing_http_requests().min(MAX_COPY_WORKERS)
+        self.copy_concurrency()
     }
 
     pub fn max_ongoing_http_requests(self) -> usize {
