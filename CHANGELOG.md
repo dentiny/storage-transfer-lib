@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include the transfer phase in OpenDAL copy errors to identify failures during source reads, destination writes, and writer close.
+
 ## 0.3.10
 
 - Preserve per-object audit reports for explicit manifests with `TransferEngine::run_tasks_with_report()`.

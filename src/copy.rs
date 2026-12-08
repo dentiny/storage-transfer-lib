@@ -15,7 +15,9 @@ pub(crate) enum CopyOutcome {
     SkippedExisting,
 }
 
-// Apply a shared HTTP limiter and retry/timeout policies to this copy.
+/// Copies a single object using the retry and timeout policies in `config`.
+/// Pass operators without their own `RetryLayer` or `TimeoutLayer` so the
+/// transfer has one retry policy and one per-attempt timeout.
 pub async fn copy_object(
     source: &Operator,
     destination: &Operator,
@@ -61,11 +63,19 @@ pub(crate) async fn copy_prepared(
                 ..Default::default()
             },
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_context("transfer_phase", "open_source_reader"))?;
     // Keep the first buffer for the write. The reader reports metadata when
     // the backend supplied it along with the data.
-    let mut stream = reader.clone().into_stream(0..size).await?;
-    let first = stream.try_next().await?;
+    let mut stream = reader
+        .clone()
+        .into_stream(0..size)
+        .await
+        .map_err(|error| error.with_context("transfer_phase", "read_source"))?;
+    let first = stream
+        .try_next()
+        .await
+        .map_err(|error| error.with_context("transfer_phase", "read_source"))?;
     let metadata = match reader.metadata() {
         Some(metadata) => metadata.clone(),
         None => source.stat(&task.path).await?,
@@ -103,13 +113,17 @@ async fn write_object(
     data: impl Stream<Item = opendal::Result<Buffer>> + Unpin,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
-    let mut writer = destination.writer_options(&task.path, write).await?;
+    let mut writer = destination
+        .writer_options(&task.path, write)
+        .await
+        .map_err(|error| error.with_context("transfer_phase", "open_destination_writer"))?;
     if let Err(error) = write_data(data, &mut writer, progress).await {
         return abort(&mut writer, error).await;
     }
 
     // Drain close under the operator's retry/timeout policy before using the writer again.
     if let Err(error) = writer.close().await {
+        let error = error.with_context("transfer_phase", "close_destination");
         return abort(&mut writer, error.into()).await;
     }
     Ok(())
@@ -120,12 +134,19 @@ async fn write_data(
     writer: &mut Writer,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<()> {
-    while let Some(buffer) = stream.try_next().await? {
+    while let Some(buffer) = stream
+        .try_next()
+        .await
+        .map_err(|error| error.with_context("transfer_phase", "read_source"))?
+    {
         if let Some(progress) = progress {
             progress.send_modify(|progress| progress.read_bytes += buffer.len() as u64);
         }
         // Let the bounded retry finish so abort retains the underlying writer state.
-        writer.write(buffer).await?;
+        writer
+            .write(buffer)
+            .await
+            .map_err(|error| error.with_context("transfer_phase", "write_destination"))?;
     }
     Ok(())
 }

@@ -1,12 +1,49 @@
 #[path = "common/bucket.rs"]
 mod common;
 
+use std::time::Duration;
+
 use common::{BUFFER_SIZE, Fault, TestBucket};
 use more_asserts::{assert_gt, assert_lt};
 use opendal::MetadataBuilder;
 use storage_transfer_lib::{
-    Error, ObjectTask, ReadConfig, TransferConfig, TransferLimits, TransferProgress,
+    Error, ObjectTask, ReadConfig, RetryConfig, TimeoutConfig, TransferConfig, TransferLimits,
+    TransferProgress, copy_object,
 };
+
+#[tokio::test(start_paused = true)]
+async fn multipart_timeout_reports_write_phase_and_aborts_upload() {
+    let size = 2 * BUFFER_SIZE + 1;
+    let task = ObjectTask {
+        path: "objects/0".to_owned(),
+        metadata: MetadataBuilder::file(size as u64).build(),
+    };
+    let config = TransferConfig {
+        timeout: TimeoutConfig {
+            io: Duration::from_secs(5),
+            ..TimeoutConfig::default()
+        },
+        retry: RetryConfig {
+            max_retries: 1,
+            delay: Duration::from_millis(1),
+            ..RetryConfig::default()
+        },
+        ..TransferConfig::default()
+    };
+
+    let bucket = TestBucket::new(&[size], Fault::SlowWrite);
+    let (source, destination) = bucket.operators();
+    let error = copy_object(&source, &destination, &task, &config)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("timeout"), "{error}");
+    assert!(
+        error.contains("transfer_phase: write_destination"),
+        "{error}"
+    );
+    bucket.assert_failures(0, 0, 1);
+}
 
 #[tokio::test]
 async fn copies_an_explicit_manifest_without_listing_the_source() {

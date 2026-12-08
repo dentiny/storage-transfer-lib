@@ -163,6 +163,16 @@ Each group implements `Default`; override only the groups and fields you need:
 
 Set queue capacity and HTTP concurrency with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
 
+Pass OpenDAL operators without `RetryLayer` or `TimeoutLayer` to
+`TransferEngine` and `copy_object`. The library installs its own layers, with
+the timeout inside the retry policy so it applies to each attempt. Configure
+longer I/O attempts and retry limits through `TransferConfig`. With OpenDAL
+0.59.5, a timeout around an in-flight retry can discard a multipart writer's
+state, causing the next write or abort to return `retry layer is in bad state`.
+Remove the extra policies and start a fresh copy for the affected object.
+Copy I/O errors include `transfer_phase` to identify the source read or
+destination write step that failed.
+
 Directory traversal follows the same pattern as
 [storage-deletion-lib](https://github.com/dentiny/storage-deletion-lib): each
 directory is listed non-recursively in its own task, and discovered subdirectories
