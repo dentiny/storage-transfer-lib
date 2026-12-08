@@ -358,16 +358,21 @@ impl Upload<'_> {
             .filter(|n| !completed.contains_key(n))
             .collect::<Vec<_>>()
             .into_iter();
-        let read_limit = read_concurrency.max(write_concurrency);
-        let max_buffered = read_prefetch.max(write_concurrency);
+        let read_limit = read_concurrency.max(1);
         let mut reads = FuturesUnordered::new();
         let mut writes = FuturesUnordered::new();
         let mut ready: VecDeque<(i32, Buffer)> = VecDeque::new();
         let mut error = None;
 
-        // Fill initial read pipeline so WAN reads overlap with destination uploads.
-        while reads.len() < read_limit
-            && let Some(number) = pending.next()
+        // Fill initial read pipeline bounded by `read_concurrency` and `write_concurrency + read_prefetch`.
+        while can_schedule_read(
+            reads.len(),
+            ready.len(),
+            writes.len(),
+            read_limit,
+            read_prefetch,
+            write_concurrency,
+        ) && let Some(number) = pending.next()
         {
             reads.push(self.read_part(session, source, path, metadata, number, progress));
         }
@@ -412,9 +417,14 @@ impl Upload<'_> {
             }
 
             if error.is_none() {
-                while reads.len() < read_limit
-                    && ready.len() + reads.len() < read_limit + max_buffered
-                    && let Some(number) = pending.next()
+                while can_schedule_read(
+                    reads.len(),
+                    ready.len(),
+                    writes.len(),
+                    read_limit,
+                    read_prefetch,
+                    write_concurrency,
+                ) && let Some(number) = pending.next()
                 {
                     reads.push(self.read_part(session, source, path, metadata, number, progress));
                 }
@@ -464,6 +474,10 @@ impl Upload<'_> {
         buffer: Buffer,
     ) -> Result<(i32, String)> {
         let _permit = self.http.acquire().await;
+        // Convert to a contiguous ByteStream and drop the original OpenDAL Buffer
+        // before awaiting the upload so multi-chunk reads are not double-buffered.
+        let body = ByteStream::from(buffer.to_bytes());
+        drop(buffer);
         let response = self
             .client
             .upload_part()
@@ -471,7 +485,7 @@ impl Upload<'_> {
             .key(self.key)
             .upload_id(&session.upload_id)
             .part_number(number)
-            .body(ByteStream::from(buffer.to_bytes()))
+            .body(body)
             .send()
             .await
             .map_err(|e| s3_error("upload part", e))?;
@@ -506,6 +520,18 @@ impl Upload<'_> {
     }
 }
 
+fn can_schedule_read(
+    reads_len: usize,
+    ready_len: usize,
+    writes_len: usize,
+    read_limit: usize,
+    read_prefetch: usize,
+    write_concurrency: usize,
+) -> bool {
+    let total_budget = write_concurrency.saturating_add(read_prefetch);
+    reads_len < read_limit && writes_len + ready_len + reads_len < total_budget
+}
+
 fn failure(message: &str) -> Error {
     opendal::Error::new(opendal::ErrorKind::Unexpected, message).into()
 }
@@ -517,4 +543,34 @@ fn error_code<E: ProvideErrorMetadata, R>(err: &SdkError<E, R>) -> Option<&str> 
 fn s3_error<E: ProvideErrorMetadata, R>(operation: &str, err: SdkError<E, R>) -> Error {
     let code = error_code(&err).unwrap_or("transport or response error");
     failure(&format!("S3 {operation} failed ({code})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_schedule_read;
+
+    #[test]
+    fn pipeline_respects_read_concurrency_and_prefetch_bounds() {
+        // Default single-stream config: 1 read, 0 prefetch, 1 write -> max 1 part in flight.
+        assert!(can_schedule_read(0, 0, 0, 1, 0, 1));
+        assert!(!can_schedule_read(1, 0, 0, 1, 0, 1));
+        assert!(!can_schedule_read(0, 0, 1, 1, 0, 1));
+
+        // Memory-bounded config: read_limit=2, prefetch=1, write=4 -> max 5 parts total.
+        assert!(can_schedule_read(0, 0, 0, 2, 1, 4));
+        assert!(can_schedule_read(1, 0, 0, 2, 1, 4));
+        assert!(!can_schedule_read(2, 0, 0, 2, 1, 4)); // capped by read_limit
+        assert!(can_schedule_read(0, 0, 4, 2, 1, 4)); // 1 prefetch allowed when writes are full
+        assert!(!can_schedule_read(1, 0, 4, 2, 1, 4)); // total would exceed 4 + 1
+        assert!(!can_schedule_read(0, 1, 4, 2, 1, 4)); // ready already holds the 1 prefetch
+
+        // Zero prefetch with multiple writers: never exceed write_concurrency.
+        assert!(can_schedule_read(0, 0, 3, 2, 0, 4));
+        assert!(!can_schedule_read(1, 0, 3, 2, 0, 4));
+        assert!(!can_schedule_read(0, 0, 4, 2, 0, 4));
+
+        // High-BDP WAN config: read=8, prefetch=8, write=8 -> max 16 parts total.
+        assert!(can_schedule_read(7, 0, 8, 8, 8, 8));
+        assert!(!can_schedule_read(8, 0, 8, 8, 8, 8));
+    }
 }
