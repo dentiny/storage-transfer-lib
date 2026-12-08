@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.15
+
+- Strictly bound `S3MultipartResume` in-flight buffers by `read_concurrency` and `write_concurrency + read_prefetch`, and drop the OpenDAL `Buffer` before awaiting `upload_part` to avoid double-buffering multi-chunk parts. (#54)
+
 ## 0.3.14
 
 - Add `TransferLimits::with_copy_concurrency()` (defaulting to `max_ongoing_http_requests.min(64)`), decouple multi-chunk read/write pipelines in `copy_object` and `S3MultipartResume`, reserve destination write headroom under the shared HTTP limit, and buffer JSONL audit report writes. (#53)
