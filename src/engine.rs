@@ -47,6 +47,9 @@ impl Source {
 impl TransferEngine {
     /// Creates an engine that lists the source through the supplied OpenDAL operator.
     ///
+    /// Pass operators without their own retry or timeout layers. Set those
+    /// policies through `config`.
+    ///
     /// # Errors
     ///
     /// Returns an error if the configuration or operator capabilities are invalid.
@@ -56,6 +59,9 @@ impl TransferEngine {
 
     /// Creates an engine for a source built with OpenDAL's `services::Fs`.
     /// The local lister resolves symbolic links within the source root.
+    ///
+    /// Pass operators without their own retry or timeout layers. Set those
+    /// policies through `config`.
     ///
     /// # Errors
     ///
