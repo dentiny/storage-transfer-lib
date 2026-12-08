@@ -131,36 +131,16 @@ impl S3MultipartResume {
                 (session, BTreeMap::new())
             }
         };
-        let mut pending = (1..=session.count())
-            .filter(|n| !completed.contains_key(n))
-            .collect::<Vec<_>>()
-            .into_iter();
-        let mut new_parts = FuturesUnordered::new();
-        let write_part = |number| upload.part(&session, source, &task.path, number, progress);
-        for number in pending.by_ref().take(config.limits.write_concurrency()) {
-            new_parts.push(write_part(number));
-        }
-        // Drain pending writes on failure while holding the lease. The remote
-        // parts survive so the replacement worker can reconcile them.
-        let mut error = None;
-        while let Some(result) = new_parts.next().await {
-            match result {
-                Ok((number, etag)) => {
-                    completed.insert(number, etag);
-                    if error.is_none()
-                        && let Some(number) = pending.next()
-                    {
-                        new_parts.push(write_part(number));
-                    }
-                }
-                Err(err) => {
-                    error.get_or_insert(err);
-                }
-            }
-        }
-        if let Some(error) = error {
-            return Err(error);
-        }
+        upload
+            .upload_missing(
+                &session,
+                source,
+                &task.path,
+                &mut completed,
+                config.limits.write_concurrency(),
+                progress,
+            )
+            .await?;
         if Fingerprint::new(&source.stat(&task.path).await?, fingerprint.size)? != fingerprint {
             return Err(failure("source identity changed while uploading"));
         }
@@ -323,11 +303,7 @@ impl Upload<'_> {
             };
             let page = match page {
                 Ok(page) => page,
-                Err(err)
-                    if err.as_service_error().and_then(|e| e.code()) == Some("NoSuchUpload") =>
-                {
-                    return Ok(None);
-                }
+                Err(err) if error_code(&err) == Some("NoSuchUpload") => return Ok(None),
                 Err(err) => return Err(s3_error("list parts", err)),
             };
             for part in page.parts() {
@@ -357,6 +333,47 @@ impl Upload<'_> {
                 .filter(|&n| n > marker.unwrap_or(0))
                 .ok_or_else(|| failure("invalid S3 ListParts pagination marker"))?;
             marker = Some(next);
+        }
+    }
+
+    async fn upload_missing(
+        &self,
+        session: &Session,
+        source: &Operator,
+        path: &str,
+        completed: &mut BTreeMap<i32, String>,
+        concurrency: usize,
+        progress: &watch::Sender<TransferProgress>,
+    ) -> Result<()> {
+        let mut pending = (1..=session.count())
+            .filter(|n| !completed.contains_key(n))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let mut in_flight = FuturesUnordered::new();
+        for number in pending.by_ref().take(concurrency) {
+            in_flight.push(self.part(session, source, path, number, progress));
+        }
+        // Drain in-flight writes on failure while holding the lease. Remote
+        // parts survive so the replacement worker can reconcile them.
+        let mut error = None;
+        while let Some(result) = in_flight.next().await {
+            match result {
+                Ok((number, etag)) => {
+                    completed.insert(number, etag);
+                    if error.is_none()
+                        && let Some(number) = pending.next()
+                    {
+                        in_flight.push(self.part(session, source, path, number, progress));
+                    }
+                }
+                Err(err) => {
+                    error.get_or_insert(err);
+                }
+            }
+        }
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -514,10 +531,11 @@ fn state_error(error: std::io::Error) -> Error {
         .into()
 }
 
+fn error_code<E: ProvideErrorMetadata, R>(err: &SdkError<E, R>) -> Option<&str> {
+    err.as_service_error().and_then(|e| e.code())
+}
+
 fn s3_error<E: ProvideErrorMetadata, R>(operation: &str, err: SdkError<E, R>) -> Error {
-    let code = err
-        .as_service_error()
-        .and_then(|e| e.code())
-        .unwrap_or("transport or response error");
+    let code = error_code(&err).unwrap_or("transport or response error");
     failure(&format!("S3 {operation} failed ({code})"))
 }

@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -36,16 +36,24 @@ struct Bucket {
     uploaded: BTreeMap<i32, Vec<u8>>,
     upload_marker: String,
     committed: Option<Vec<u8>>,
-    aborted: bool,
     expire_on_list: bool,
     lose_complete_response: bool,
 }
 
-async fn body(mut input: Incoming) -> Vec<u8> {
+fn ok(body: impl Into<String>) -> Response<String> {
+    Response::new(body.into())
+}
+
+fn err(status: StatusCode, code: &str) -> Response<String> {
+    Response::builder()
+        .status(status)
+        .body(format!("<Error><Code>{code}</Code></Error>"))
+        .unwrap()
+}
+
+async fn read_body(mut input: Incoming) -> Vec<u8> {
     let mut result = Vec::new();
-    while let Some(frame) =
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut input).poll_frame(cx)).await
-    {
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut input).poll_frame(cx)).await {
         if let Ok(bytes) = frame.unwrap().into_data() {
             result.extend_from_slice(&bytes);
         }
@@ -53,17 +61,18 @@ async fn body(mut input: Incoming) -> Vec<u8> {
     result
 }
 
-async fn request(
+async fn handle(
     req: Request<Incoming>,
     state: Arc<Mutex<Bucket>>,
 ) -> Result<Response<String>, Infallible> {
     let (req, input) = req.into_parts();
     assert_eq!(req.uri.path(), "/bucket/prefix/large");
-    let content = body(input).await;
+    let content = read_body(input).await;
     let query: BTreeMap<_, _> =
         form_urlencoded::parse(req.uri.query().unwrap_or_default().as_bytes()).collect();
     let mut s = state.lock().unwrap();
-    let response = match (req.method, query.get("uploadId"), query.get("partNumber")) {
+    let current_id = format!("upload-{}", s.initiated);
+    let resp = match (req.method, query.get("uploadId"), query.get("partNumber")) {
         (Method::HEAD, _, _) => match &s.committed {
             Some(bytes) => Response::builder()
                 .header("content-length", bytes.len())
@@ -81,20 +90,17 @@ async fn request(
                 .to_str()
                 .unwrap()
                 .to_owned();
-            Response::new(format!(
+            ok(format!(
                 "<InitiateMultipartUploadResult><UploadId>upload-{}</UploadId></InitiateMultipartUploadResult>",
                 s.initiated
             ))
         }
         (Method::PUT, Some(id), Some(number)) => {
-            assert_eq!(id, &format!("upload-{}", s.initiated));
+            assert_eq!(id.as_ref(), current_id);
             let n = number.parse().unwrap();
             s.writes.push(n);
             if n == 2 && !s.allow_second {
-                Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body("<Error><Code>SlowDown</Code></Error>".into())
-                    .unwrap()
+                err(StatusCode::SERVICE_UNAVAILABLE, "SlowDown")
             } else {
                 s.uploaded.insert(n, content);
                 Response::builder()
@@ -104,118 +110,44 @@ async fn request(
             }
         }
         (Method::GET, Some(id), None) => {
-            assert_eq!(id, &format!("upload-{}", s.initiated));
+            assert_eq!(id.as_ref(), current_id);
             if s.expire_on_list {
                 s.expire_on_list = false;
                 s.uploaded.clear();
-                return Ok(Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .body("<Error><Code>NoSuchUpload</Code></Error>".into())
-                    .unwrap());
+                err(StatusCode::NOT_FOUND, "NoSuchUpload")
+            } else {
+                let parts: String = s
+                    .uploaded
+                    .iter()
+                    .map(|(n, data)| {
+                        format!(
+                            "<Part><PartNumber>{n}</PartNumber><ETag>\"part-{n}\"</ETag><Size>{}</Size></Part>",
+                            data.len()
+                        )
+                    })
+                    .collect();
+                ok(format!(
+                    "<ListPartsResult><IsTruncated>false</IsTruncated>{parts}</ListPartsResult>"
+                ))
             }
-            let parts = s.uploaded.iter().map(|(n, data)| format!(
-                "<Part><PartNumber>{n}</PartNumber><ETag>\"part-{n}\"</ETag><Size>{}</Size></Part>", data.len()
-            )).collect::<String>();
-            Response::new(format!(
-                "<ListPartsResult><IsTruncated>false</IsTruncated>{parts}</ListPartsResult>"
-            ))
         }
         (Method::POST, Some(id), None) => {
-            assert_eq!(id, &format!("upload-{}", s.initiated));
+            assert_eq!(id.as_ref(), current_id);
             assert_eq!(req.headers["if-none-match"], "*");
             assert!(s.committed.is_none());
             let xml = String::from_utf8(content).unwrap();
-            assert!(
-                xml.contains("<PartNumber>1</PartNumber>")
-                    && xml.contains("<PartNumber>2</PartNumber>")
-            );
+            assert!(xml.contains("<PartNumber>1</PartNumber>") && xml.contains("<PartNumber>2</PartNumber>"));
             s.committed = Some(s.uploaded.values().flatten().copied().collect());
             if s.lose_complete_response {
-                return Ok(Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body("<Error><Code>ServiceUnavailable</Code></Error>".into())
-                    .unwrap());
+                err(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+            } else {
+                ok("<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>")
             }
-            Response::new("<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>".into())
         }
-        (Method::DELETE, _, _) => {
-            s.aborted = true;
-            panic!("failed uploads must remain resumable");
-        }
+        (Method::DELETE, _, _) => panic!("failed uploads must remain resumable"),
         unexpected => panic!("unexpected S3 request {unexpected:?}"),
     };
-    Ok(response)
-}
-
-async fn serve(state: Arc<Mutex<Bucket>>) -> (JoinSet<()>, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let mut server = JoinSet::new();
-    server.spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let state = state.clone();
-            connections.spawn(async move {
-                hyper::server::conn::http1::Builder::new()
-                    .serve_connection(
-                        TokioIo::new(socket),
-                        service_fn(move |req| request(req, state.clone())),
-                    )
-                    .await
-                    .unwrap();
-            });
-        }
-    });
-    (server, endpoint)
-}
-
-fn engine(endpoint: &str, source: &Path, state: &Path) -> TransferEngine {
-    let input = Operator::new(Fs::default().root(source.to_str().unwrap())).unwrap();
-    let destination = Operator::new(
-        S3::default()
-            .bucket("bucket")
-            .root("prefix")
-            .region("us-ashburn-1")
-            .endpoint(endpoint)
-            .access_key_id("test-key")
-            .secret_access_key("test-secret")
-            .disable_config_load()
-            .disable_ec2_metadata(),
-    )
-    .unwrap();
-    let client = aws_sdk_s3::Client::from_conf(
-        aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new("us-ashburn-1"))
-            .credentials_provider(Credentials::new(
-                "test-key",
-                "test-secret",
-                None,
-                None,
-                "test",
-            ))
-            .endpoint_url(endpoint)
-            .force_path_style(true)
-            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-            .retry_config(RetryConfig::disabled())
-            .build(),
-    );
-    let config = TransferConfig {
-        chunk_size: PART,
-        ..TransferConfig::default()
-    };
-    TransferEngine::new(input, destination, config)
-        .unwrap()
-        .with_s3_multipart_resume(S3MultipartResume::new(client, state, "fixture"))
-        .unwrap()
-}
-
-fn task() -> Vec<ObjectTask> {
-    vec![ObjectTask {
-        path: "large".into(),
-        metadata: MetadataBuilder::file(SIZE as u64).build(),
-    }]
+    Ok(resp)
 }
 
 struct Fixture {
@@ -230,7 +162,24 @@ impl Fixture {
     async fn new(bucket: Bucket, data: &[u8]) -> Self {
         opendal::install_default();
         let bucket = Arc::new(Mutex::new(bucket));
-        let (_server, endpoint) = serve(bucket.clone()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let state_ref = bucket.clone();
+        let mut _server = JoinSet::new();
+        _server.spawn(async move {
+            let mut conns = JoinSet::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                let state = state_ref.clone();
+                conns.spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |req| handle(req, state.clone())),
+                        )
+                        .await;
+                });
+            }
+        });
         let input = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         std::fs::write(input.path().join("large"), data).unwrap();
@@ -244,8 +193,43 @@ impl Fixture {
     }
 
     async fn run(&self) -> TransferResult<TransferProgress> {
-        engine(&self.endpoint, self.input.path(), self.state.path())
-            .run_tasks(task())
+        let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
+        let destination = Operator::new(
+            S3::default()
+                .bucket("bucket")
+                .root("prefix")
+                .region("us-ashburn-1")
+                .endpoint(&self.endpoint)
+                .access_key_id("test-key")
+                .secret_access_key("test-secret")
+                .disable_config_load()
+                .disable_ec2_metadata(),
+        )
+        .unwrap();
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-ashburn-1"))
+                .credentials_provider(Credentials::new("test-key", "test-secret", None, None, "test"))
+                .endpoint_url(&self.endpoint)
+                .force_path_style(true)
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .retry_config(RetryConfig::disabled())
+                .build(),
+        );
+        let config = TransferConfig {
+            chunk_size: PART,
+            ..TransferConfig::default()
+        };
+        let task = ObjectTask {
+            path: "large".into(),
+            metadata: MetadataBuilder::file(SIZE as u64).build(),
+        };
+        TransferEngine::new(source, destination, config)
+            .unwrap()
+            .with_s3_multipart_resume(S3MultipartResume::new(client, self.state.path(), "fixture"))
+            .unwrap()
+            .run_tasks(vec![task])
             .await
     }
 }
@@ -254,20 +238,17 @@ impl Fixture {
 async fn reuses_committed_parts_after_worker_replacement() {
     let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
     let fixture = Fixture::new(Bucket::default(), &data).await;
-    let failed = fixture.run().await.unwrap_err();
-    assert!(failed.to_string().contains("SlowDown"));
+    assert!(fixture.run().await.unwrap_err().to_string().contains("SlowDown"));
     {
         let mut s = fixture.bucket.lock().unwrap();
         assert_eq!(s.writes, [1, 2]);
         assert_eq!(s.uploaded.len(), 1);
-        assert!(!s.aborted);
         s.allow_second = true;
     }
     let progress = fixture.run().await.unwrap();
     assert_eq!(progress.read_bytes, 17);
     assert_eq!(progress.copied_bytes, SIZE as u64);
-    let progress = fixture.run().await.unwrap();
-    assert_eq!(progress.read_bytes, 0);
+    assert_eq!(fixture.run().await.unwrap().read_bytes, 0);
 
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.writes, [1, 2, 2]);
@@ -285,8 +266,14 @@ async fn refuses_to_reuse_parts_after_source_changes() {
         .unwrap()
         .set_modified(SystemTime::now() + Duration::from_secs(60))
         .unwrap();
-    let failed = fixture.run().await.unwrap_err();
-    assert!(failed.to_string().contains("source identity changed"));
+    assert!(
+        fixture
+            .run()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("source identity changed")
+    );
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.writes, [1, 2]);
     assert!(s.committed.is_none());
@@ -301,8 +288,7 @@ async fn starts_new_upload_only_when_old_session_is_gone() {
         s.allow_second = true;
         s.expire_on_list = true;
     }
-    let progress = fixture.run().await.unwrap();
-    assert_eq!(progress.read_bytes, SIZE as u64);
+    assert_eq!(fixture.run().await.unwrap().read_bytes, SIZE as u64);
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.initiated, 2);
     assert_eq!(s.writes, [1, 2, 1, 2]);
@@ -319,10 +305,8 @@ async fn recognizes_completion_when_response_is_lost() {
         &vec![9; SIZE],
     )
     .await;
-
     assert!(fixture.run().await.is_err());
     assert!(fixture.bucket.lock().unwrap().committed.is_some());
-    let progress = fixture.run().await.unwrap();
-    assert_eq!(progress.read_bytes, 0);
+    assert_eq!(fixture.run().await.unwrap().read_bytes, 0);
     assert_eq!(fixture.bucket.lock().unwrap().writes, [1, 2]);
 }
