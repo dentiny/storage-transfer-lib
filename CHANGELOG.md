@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.14
+
+- Add `TransferLimits::with_copy_concurrency()` (defaulting to `max_ongoing_http_requests.min(64)`), decouple multi-chunk read/write pipelines in `copy_object` and `S3MultipartResume`, reserve destination write headroom under the shared HTTP limit, and buffer JSONL audit report writes. (#53)
+
 ## 0.3.13
 
 - Add `HttpTransportConfig`, `with_http_transport()`, and `with_reqwest_client()` to configure HTTP/1.1 keep-alive connection pools for high-BDP WAN S3 transfers and avoid HTTP/2 single-connection multiplexing bottlenecks. (#52)
