@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.16
+
+- Add `TransferEngine::with_skip_links()` (default `true`) to skip symlinks and hardlinks during local filesystem listing.
+- Treat `Error::UnsupportedEntry` (such as Unix domain sockets returning `EntryMode::Unknown`) as tolerable when `with_tolerate_errors(true)` is enabled, recording the entry error in the transfer report instead of aborting the transfer.
+
 ## 0.3.15
 
 - Strictly bound `S3MultipartResume` in-flight buffers by `read_concurrency` and `write_concurrency + read_prefetch`, and drop the OpenDAL `Buffer` before awaiting `upload_part` to avoid double-buffering multi-chunk parts. (#54)
