@@ -170,10 +170,12 @@ the metadata supported by the destination.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
 Supply non-overlapping roots and an existing source directory. For an `Fs` source,
-`TransferEngine::new_local` follows symbolic links within the source root and
-stores their contents at the link's relative path. Links outside the root or
-with missing targets are skipped. Other link resolution errors fail the transfer.
-The source must not contain directory link cycles. Use UTF-8 names without
+`TransferEngine::new_local` skips symbolic links (including dangling links) and
+hard-linked files (`nlink > 1` on Unix) by default. Call `with_skip_links(false)`
+to follow symbolic links within the source root (storing their contents at the
+link's relative path) and copy hard-linked files; links outside the root are
+still skipped and other link resolution errors fail the transfer. When following
+links, the source must not contain directory link cycles. Use UTF-8 names without
 leading/trailing whitespace.
 Empty directories, permissions, ownership and timestamps are not preserved.
 Use `Fs` without `atomic_write_dir` for create-only writes. Failed
@@ -381,7 +383,8 @@ Object statuses are `copied` or `failed`. A failed run can leave listed objects 
 
 Enable `engine.with_tolerate_errors(true)` to continue after `PermissionDenied`
 or `NotFound` during individual link resolution or object copies. With the
-option disabled, including for dangling symlinks, these failures stop the run.
+option disabled, these failures (including dangling symlinks when
+`with_skip_links(false)` is set) stop the run.
 Link resolution failures produce an `entry_error` record with the relative
 path and error. Copy failures use the existing `failed` object status. The run
 succeeds once the remaining entries finish. Other errors, including directory

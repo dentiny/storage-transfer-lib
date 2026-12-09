@@ -1,3 +1,6 @@
+use std::fs::Metadata as FsMetadata;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use ::opendal::raw::new_std_io_error;
@@ -14,17 +17,25 @@ use super::{DirectoryEntries, DirectoryLister};
 pub(crate) struct LocalFsLister {
     source: Operator,
     root: PathBuf,
+    skip_links: bool,
 }
 
 impl LocalFsLister {
-    pub(crate) fn new(source: &Operator, config: &TransferConfig) -> Self {
+    pub(crate) fn new(source: &Operator, config: &TransferConfig, skip_links: bool) -> Self {
         // Use the underlying lister so OpenDAL's CompleteLayer does not
         // follow unknown entries before we can resolve them against the root.
         let lister = Operator::from_parts(source.context().clone(), source.base_service().clone());
         Self {
             source: with_policies(lister, config),
             root: PathBuf::from(source.info().root()),
+            skip_links,
         }
+    }
+
+    async fn symlink_metadata(&self, path: &str) -> Result<FsMetadata> {
+        tokio::fs::symlink_metadata(self.root.join(path))
+            .await
+            .map_err(|error| new_std_io_error(error).with_context("path", path).into())
     }
 
     async fn resolve_link(&self, path: &str) -> Result<Option<Metadata>> {
@@ -39,6 +50,18 @@ impl LocalFsLister {
     }
 }
 
+fn is_hard_link(metadata: &FsMetadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
 impl DirectoryLister for LocalFsLister {
     fn list<'a>(
         &'a self,
@@ -49,15 +72,40 @@ impl DirectoryLister for LocalFsLister {
             let entries = open_directory(&self.source, directory, page_size, false).await?;
             Ok(entries
                 .try_filter_map(move |(path, metadata)| async move {
-                    if metadata.mode() != EntryMode::Unknown {
-                        return Ok(Some((path, Ok(metadata))));
+                    match metadata.mode() {
+                        EntryMode::DIR => Ok(Some((path, Ok(metadata)))),
+                        EntryMode::FILE => {
+                            if !self.skip_links {
+                                return Ok(Some((path, Ok(metadata))));
+                            }
+                            validate_child(directory, &path, EntryMode::FILE)?;
+                            Ok(match self.symlink_metadata(&path).await {
+                                Ok(fs_meta)
+                                    if fs_meta.file_type().is_symlink()
+                                        || is_hard_link(&fs_meta) =>
+                                {
+                                    None
+                                }
+                                Ok(_) => Some((path, Ok(metadata))),
+                                Err(error) => Some((path, Err(error))),
+                            })
+                        }
+                        EntryMode::Unknown => {
+                            validate_child(directory, &path, EntryMode::Unknown)?;
+                            if self.skip_links {
+                                return Ok(match self.symlink_metadata(&path).await {
+                                    Ok(fs_meta) if fs_meta.file_type().is_symlink() => None,
+                                    Ok(_) => Some((path, Ok(metadata))),
+                                    Err(error) => Some((path, Err(error))),
+                                });
+                            }
+                            Ok(match self.resolve_link(&path).await {
+                                Ok(Some(target)) => Some((path, Ok(target))),
+                                Ok(None) => None,
+                                Err(error) => Some((path, Err(error))),
+                            })
+                        }
                     }
-                    validate_child(directory, &path, EntryMode::Unknown)?;
-                    Ok(match self.resolve_link(&path).await {
-                        Ok(Some(target)) => Some((path, Ok(target))),
-                        Ok(None) => None,
-                        Err(error) => Some((path, Err(error))),
-                    })
                 })
                 .boxed())
         })
