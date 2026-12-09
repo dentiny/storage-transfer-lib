@@ -26,6 +26,7 @@ pub struct TransferEngine {
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
+    skip_links: bool,
     resume: bool,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
@@ -58,7 +59,9 @@ impl TransferEngine {
     }
 
     /// Creates an engine for a source built with OpenDAL's `services::Fs`.
-    /// The local lister resolves symbolic links within the source root.
+    /// By default, the local lister skips symbolic links and hard-linked files;
+    /// call [`Self::with_skip_links`] with `false` to follow symbolic links
+    /// within the source root and copy hard-linked files.
     ///
     /// Pass operators without their own retry or timeout layers. Set those
     /// policies through `config`.
@@ -88,6 +91,7 @@ impl TransferEngine {
             progress,
             stats,
             tolerate_errors: false,
+            skip_links: true,
             resume: false,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
@@ -101,6 +105,17 @@ impl TransferEngine {
     /// still stop the run.
     pub fn with_tolerate_errors(mut self, tolerate_errors: bool) -> Self {
         self.tolerate_errors = tolerate_errors;
+        self
+    }
+
+    /// Skip symbolic links and hard-linked files (`nlink > 1` on Unix) when
+    /// listing a local filesystem source via [`Self::new_local`]. This option
+    /// is enabled by default.
+    ///
+    /// When disabled, symbolic links within the source root are followed and
+    /// hard-linked files are copied.
+    pub fn with_skip_links(mut self, skip_links: bool) -> Self {
+        self.skip_links = skip_links;
         self
     }
 
@@ -210,7 +225,9 @@ impl TransferEngine {
             with_policies(self.destination.clone().layer(layer.clone()), &self.config);
         let lister: Box<dyn DirectoryLister> = match (manifest, &self.source) {
             (Some(manifest), _) => Box::new(manifest),
-            (None, Source::Local(_)) => Box::new(LocalFsLister::new(&source, &self.config)),
+            (None, Source::Local(_)) => {
+                Box::new(LocalFsLister::new(&source, &self.config, self.skip_links))
+            }
             (None, Source::OpenDal(_)) => {
                 Box::new(OpenDalLister::new(source.clone(), self.config.limits))
             }

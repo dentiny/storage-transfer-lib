@@ -61,7 +61,59 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_transfer_follows_links_within_its_root() {
+async fn local_transfer_skips_symlinks_and_hardlinks_by_default() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input");
+    let source = local(&input);
+    let output = directory.path().join("output");
+    let destination = local(&output);
+    source.write("regular.txt", "keep").await.unwrap();
+    source.write("nested/keep.txt", "nested").await.unwrap();
+    source.write("checkpoints/shard", "weights").await.unwrap();
+
+    symlink("regular.txt", input.join("file-link")).unwrap();
+    symlink("nested", input.join("directory-link")).unwrap();
+    symlink("missing", input.join("dangling")).unwrap();
+    tokio::fs::hard_link(input.join("checkpoints/shard"), input.join("hard-link"))
+        .await
+        .unwrap();
+    let outside = directory.path().join("outside");
+    tokio::fs::write(&outside, "external").await.unwrap();
+    symlink(&outside, input.join("external")).unwrap();
+
+    let mut engine =
+        TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
+    assert_eq!(engine.run().await.unwrap().copied_objects, 2);
+    assert_eq!(
+        tokio::fs::read(output.join("regular.txt")).await.unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        tokio::fs::read(output.join("nested/keep.txt"))
+            .await
+            .unwrap(),
+        b"nested"
+    );
+    for skipped in [
+        "checkpoints/shard",
+        "hard-link",
+        "file-link",
+        "directory-link/keep.txt",
+        "dangling",
+        "external",
+    ] {
+        assert!(
+            !output.join(skipped).exists(),
+            "{skipped} should be skipped"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_transfer_follows_links_within_its_root_when_skip_links_disabled() {
     use std::os::unix::fs::symlink;
 
     let directory = tempfile::tempdir().unwrap();
@@ -80,8 +132,9 @@ async fn local_transfer_follows_links_within_its_root() {
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
 
-    let mut engine =
-        TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
+    let mut engine = TransferEngine::new_local(source, destination, TransferConfig::default())
+        .unwrap()
+        .with_skip_links(false);
     assert_eq!(engine.run().await.unwrap().copied_objects, 4);
     for path in [
         "checkpoints/shard",
@@ -157,7 +210,8 @@ async fn tolerates_and_reports_dangling_links_only_when_enabled() {
         destination.clone(),
         TransferConfig::default(),
     )
-    .unwrap();
+    .unwrap()
+    .with_skip_links(false);
     assert!(matches!(
         engine.run().await,
         Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::NotFound
