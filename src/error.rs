@@ -20,14 +20,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub(crate) fn is_tolerable(&self) -> bool {
-        matches!(
-            self,
-            Self::Storage(error)
-                if matches!(
-                    error.kind(),
-                    opendal::ErrorKind::PermissionDenied | opendal::ErrorKind::NotFound
-                )
-        )
+        match self {
+            Self::UnsupportedEntry(_) => true,
+            Self::Storage(error) => matches!(
+                error.kind(),
+                opendal::ErrorKind::PermissionDenied | opendal::ErrorKind::NotFound
+            ),
+            _ => false,
+        }
     }
 }
 

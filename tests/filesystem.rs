@@ -259,3 +259,54 @@ async fn copies_memory_objects_to_a_directory() {
         b"payload"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tolerates_unix_socket_entries_when_error_tolerance_is_enabled() {
+    use std::os::unix::net::UnixListener;
+
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let report = tempfile::NamedTempFile::new().unwrap();
+    tokio::fs::write(source.path().join("regular.txt"), b"ok")
+        .await
+        .unwrap();
+    let socket_path = source.path().join("daemon.ipc");
+    let _listener = UnixListener::bind(&socket_path).unwrap();
+
+    // Default (tolerate_errors = false) still fails with UnsupportedEntry.
+    let mut strict = TransferEngine::new(
+        local(source.path()),
+        local(destination.path()),
+        TransferConfig::default(),
+    )
+    .unwrap();
+    let err = strict.run().await.unwrap_err();
+    assert!(
+        matches!(err, storage_transfer_lib::Error::UnsupportedEntry(ref p) if p == "daemon.ipc"),
+        "expected UnsupportedEntry for daemon.ipc, got {err:?}"
+    );
+
+    // With tolerate_errors = true, the socket is skipped and recorded in the report.
+    let mut tolerant = TransferEngine::new(
+        local(source.path()),
+        local(destination.path()),
+        TransferConfig::default(),
+    )
+    .unwrap()
+    .with_tolerate_errors(true);
+    tolerant.run_with_report(report.path()).await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(destination.path().join("regular.txt"))
+            .await
+            .unwrap(),
+        b"ok"
+    );
+    assert!(!destination.path().join("daemon.ipc").exists());
+    let report_body = tokio::fs::read_to_string(report.path()).await.unwrap();
+    assert!(
+        report_body.contains("daemon.ipc") && report_body.contains("unknown entry type"),
+        "expected socket error in report, got: {report_body}"
+    );
+}
