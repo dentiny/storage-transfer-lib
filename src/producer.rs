@@ -181,7 +181,16 @@ impl BucketProducer {
                     pending.paths.lock().unwrap().push(path);
                     pending.ready.notify_one();
                 }
-                EntryMode::Unknown => return Err(Error::UnsupportedEntry(path)),
+                EntryMode::Unknown => {
+                    let error = Error::UnsupportedEntry(path.clone());
+                    if self.tolerate_errors && error.is_tolerable() {
+                        if let Some(report) = &self.report {
+                            report.entry_error(&path, &error).await?;
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(())

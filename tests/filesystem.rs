@@ -259,3 +259,56 @@ async fn copies_memory_objects_to_a_directory() {
         b"payload"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tolerates_unix_socket_entries_when_error_tolerance_is_enabled() {
+    use std::os::unix::net::UnixListener;
+
+    let source = tempfile::tempdir().unwrap();
+    let strict_dest = tempfile::tempdir().unwrap();
+    let tolerant_dest = tempfile::tempdir().unwrap();
+    let report_dir = tempfile::tempdir().unwrap();
+    let report_path = report_dir.path().join("report.jsonl");
+    tokio::fs::write(source.path().join("regular.txt"), b"ok")
+        .await
+        .unwrap();
+    let socket_path = source.path().join("daemon.ipc");
+    let _listener = UnixListener::bind(&socket_path).unwrap();
+
+    // Default (tolerate_errors = false) still fails with UnsupportedEntry.
+    let mut strict = TransferEngine::new(
+        local(source.path()),
+        local(strict_dest.path()),
+        TransferConfig::default(),
+    )
+    .unwrap();
+    let err = strict.run().await.unwrap_err();
+    assert!(
+        matches!(err, storage_transfer_lib::Error::UnsupportedEntry(ref p) if p == "daemon.ipc"),
+        "expected UnsupportedEntry for daemon.ipc, got {err:?}"
+    );
+
+    // With tolerate_errors = true, the socket is skipped and recorded in the report.
+    let mut tolerant = TransferEngine::new(
+        local(source.path()),
+        local(tolerant_dest.path()),
+        TransferConfig::default(),
+    )
+    .unwrap()
+    .with_tolerate_errors(true);
+    tolerant.run_with_report(&report_path).await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(tolerant_dest.path().join("regular.txt"))
+            .await
+            .unwrap(),
+        b"ok"
+    );
+    assert!(!tolerant_dest.path().join("daemon.ipc").exists());
+    let report_body = tokio::fs::read_to_string(&report_path).await.unwrap();
+    assert!(
+        report_body.contains("daemon.ipc") && report_body.contains("unknown entry type"),
+        "expected socket error in report, got: {report_body}"
+    );
+}
