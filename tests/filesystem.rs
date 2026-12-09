@@ -266,8 +266,10 @@ async fn tolerates_unix_socket_entries_when_error_tolerance_is_enabled() {
     use std::os::unix::net::UnixListener;
 
     let source = tempfile::tempdir().unwrap();
-    let destination = tempfile::tempdir().unwrap();
-    let report = tempfile::NamedTempFile::new().unwrap();
+    let strict_dest = tempfile::tempdir().unwrap();
+    let tolerant_dest = tempfile::tempdir().unwrap();
+    let report_dir = tempfile::tempdir().unwrap();
+    let report_path = report_dir.path().join("report.jsonl");
     tokio::fs::write(source.path().join("regular.txt"), b"ok")
         .await
         .unwrap();
@@ -277,7 +279,7 @@ async fn tolerates_unix_socket_entries_when_error_tolerance_is_enabled() {
     // Default (tolerate_errors = false) still fails with UnsupportedEntry.
     let mut strict = TransferEngine::new(
         local(source.path()),
-        local(destination.path()),
+        local(strict_dest.path()),
         TransferConfig::default(),
     )
     .unwrap();
@@ -290,21 +292,21 @@ async fn tolerates_unix_socket_entries_when_error_tolerance_is_enabled() {
     // With tolerate_errors = true, the socket is skipped and recorded in the report.
     let mut tolerant = TransferEngine::new(
         local(source.path()),
-        local(destination.path()),
+        local(tolerant_dest.path()),
         TransferConfig::default(),
     )
     .unwrap()
     .with_tolerate_errors(true);
-    tolerant.run_with_report(report.path()).await.unwrap();
+    tolerant.run_with_report(&report_path).await.unwrap();
 
     assert_eq!(
-        tokio::fs::read(destination.path().join("regular.txt"))
+        tokio::fs::read(tolerant_dest.path().join("regular.txt"))
             .await
             .unwrap(),
         b"ok"
     );
-    assert!(!destination.path().join("daemon.ipc").exists());
-    let report_body = tokio::fs::read_to_string(report.path()).await.unwrap();
+    assert!(!tolerant_dest.path().join("daemon.ipc").exists());
+    let report_body = tokio::fs::read_to_string(&report_path).await.unwrap();
     assert!(
         report_body.contains("daemon.ipc") && report_body.contains("unknown entry type"),
         "expected socket error in report, got: {report_body}"

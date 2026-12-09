@@ -4,8 +4,8 @@
 
 ## 0.3.16
 
-- Add `TransferEngine::with_skip_links()` (default `true`) to skip symlinks and hardlinks during local filesystem listing.
-- Treat `Error::UnsupportedEntry` (such as Unix domain sockets returning `EntryMode::Unknown`) as tolerable when `with_tolerate_errors(true)` is enabled, recording the entry error in the transfer report instead of aborting the transfer.
+- Add `TransferEngine::with_skip_links()` (default `true`) to skip symlinks and hardlinks during local filesystem listing. (#55)
+- Treat `Error::UnsupportedEntry` (such as Unix domain sockets returning `EntryMode::Unknown`) as tolerable when `with_tolerate_errors(true)` is enabled, recording the entry error in the transfer report instead of aborting the transfer. (#56)
 
 ## 0.3.15
 
