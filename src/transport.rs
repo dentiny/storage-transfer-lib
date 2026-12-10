@@ -1,10 +1,8 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use opendal::{HttpTransporter, Operator};
 use opendal_http_transport_reqwest::ReqwestTransport;
 
-use crate::dns::{CachingDnsResolver, DEFAULT_DNS_CACHE_TTL};
 use crate::{Error, Result};
 
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 256;
@@ -36,12 +34,9 @@ pub struct HttpTransportConfig {
     pub tcp_keepalive: Option<Duration>,
     /// TCP connect timeout (`Some(10s)` by default).
     pub connect_timeout: Option<Duration>,
-    /// In-process DNS cache TTL (`Some(300s)` by default).
-    ///
-    /// When `Some(ttl)`, configures a [`CachingDnsResolver`] with singleflight
-    /// coalescing, multi-IP round-robin rotation, and stale-while-error
-    /// fallback. Set to `None` to use `reqwest`'s default system resolver.
-    pub dns_cache_ttl: Option<Duration>,
+    /// Use `reqwest`'s built-in `hickory-dns` async resolver with in-process
+    /// DNS caching instead of the system `getaddrinfo` resolver (`true` by default).
+    pub hickory_dns: bool,
 }
 
 impl Default for HttpTransportConfig {
@@ -53,7 +48,7 @@ impl Default for HttpTransportConfig {
             tcp_nodelay: true,
             tcp_keepalive: Some(DEFAULT_TCP_KEEPALIVE),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
-            dns_cache_ttl: Some(DEFAULT_DNS_CACHE_TTL),
+            hickory_dns: true,
         }
     }
 }
@@ -69,12 +64,10 @@ impl HttpTransportConfig {
             .pool_max_idle_per_host(self.pool_max_idle_per_host)
             .pool_idle_timeout(self.pool_idle_timeout)
             .tcp_nodelay(self.tcp_nodelay)
-            .tcp_keepalive(self.tcp_keepalive);
+            .tcp_keepalive(self.tcp_keepalive)
+            .hickory_dns(self.hickory_dns);
         if let Some(connect_timeout) = self.connect_timeout {
             builder = builder.connect_timeout(connect_timeout);
-        }
-        if let Some(dns_cache_ttl) = self.dns_cache_ttl {
-            builder = builder.dns_resolver(Arc::new(CachingDnsResolver::new(dns_cache_ttl)));
         }
         builder
     }
