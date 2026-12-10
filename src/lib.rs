@@ -1,6 +1,7 @@
 mod common;
 mod config;
 mod copy;
+mod dns;
 mod engine;
 mod error;
 mod http_limit;
@@ -19,6 +20,7 @@ mod worker;
 pub use common::{ObjectTask, TransferProgress};
 pub use config::{ReadConfig, RetryConfig, TimeoutConfig, TransferConfig, TransferLimits};
 pub use copy::copy_object;
+pub use dns::{CachingDnsResolver, DEFAULT_DNS_CACHE_TTL};
 pub use engine::TransferEngine;
 pub use error::{Error, Result};
 pub use http_limit::HttpConcurrencyLimitLayer;
