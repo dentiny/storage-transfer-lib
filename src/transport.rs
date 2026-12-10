@@ -34,6 +34,9 @@ pub struct HttpTransportConfig {
     pub tcp_keepalive: Option<Duration>,
     /// TCP connect timeout (`Some(10s)` by default).
     pub connect_timeout: Option<Duration>,
+    /// Use `reqwest`'s built-in `hickory-dns` async resolver with in-process
+    /// DNS caching instead of the system `getaddrinfo` resolver (`true` by default).
+    pub hickory_dns: bool,
 }
 
 impl Default for HttpTransportConfig {
@@ -45,6 +48,7 @@ impl Default for HttpTransportConfig {
             tcp_nodelay: true,
             tcp_keepalive: Some(DEFAULT_TCP_KEEPALIVE),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+            hickory_dns: true,
         }
     }
 }
@@ -60,7 +64,8 @@ impl HttpTransportConfig {
             .pool_max_idle_per_host(self.pool_max_idle_per_host)
             .pool_idle_timeout(self.pool_idle_timeout)
             .tcp_nodelay(self.tcp_nodelay)
-            .tcp_keepalive(self.tcp_keepalive);
+            .tcp_keepalive(self.tcp_keepalive)
+            .hickory_dns(self.hickory_dns);
         if let Some(connect_timeout) = self.connect_timeout {
             builder = builder.connect_timeout(connect_timeout);
         }
