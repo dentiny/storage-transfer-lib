@@ -49,11 +49,7 @@ impl S3MultipartResume {
 
     /// Resume an in-progress multipart upload for `path` using a previously logged `upload_id`.
     /// The part size is inferred from part 1 if present on S3, or falls back to `TransferConfig`.
-    pub fn with_upload_id(
-        mut self,
-        path: impl Into<String>,
-        upload_id: impl Into<String>,
-    ) -> Self {
+    pub fn with_upload_id(mut self, path: impl Into<String>, upload_id: impl Into<String>) -> Self {
         self.sessions.insert(
             path.into(),
             ResumeHint {

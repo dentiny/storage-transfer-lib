@@ -5,14 +5,14 @@ use opendal::Operator;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
+#[cfg(feature = "s3-multipart-resume")]
+use crate::S3MultipartResume;
 use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
-#[cfg(feature = "s3-multipart-resume")]
-use crate::S3MultipartResume;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
     TransferProgress, TransferStats,

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.17
+
+- Enable `reqwest`'s `hickory-dns` async resolver with in-process DNS caching in `HttpTransportConfig` (`hickory_dns: true` by default). (#57)
+
 ## 0.3.16
 
 - Add `TransferEngine::with_skip_links()` (default `true`) to skip symlinks and hardlinks during local filesystem listing. (#55)
