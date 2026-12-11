@@ -32,7 +32,6 @@ pub async fn copy_object(
         &with_policies(destination.clone().layer(layer), config),
         task,
         config,
-        ExistingPolicy::Skip,
         None,
     )
     .await
@@ -44,7 +43,6 @@ pub(crate) async fn copy_prepared(
     destination: &Operator,
     task: &ObjectTask,
     config: &TransferConfig,
-    existing_policy: ExistingPolicy,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
@@ -52,7 +50,7 @@ pub(crate) async fn copy_prepared(
     if destination.info().capability().stat
         && let Some(target) = existing_metadata(destination, &task.path).await?
     {
-        match existing_policy {
+        match config.existing_policy {
             ExistingPolicy::Skip => ensure_file(&task.path, &target)?,
             ExistingPolicy::Verify => {
                 let metadata = source.stat(&task.path).await?;
@@ -131,7 +129,7 @@ pub(crate) async fn copy_prepared(
                 ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
             ) =>
         {
-            if existing_policy == ExistingPolicy::Skip
+            if config.existing_policy == ExistingPolicy::Skip
                 || verify_existing(destination, &task.path, &metadata).await?
             {
                 Ok(CopyOutcome::SkippedExisting)
