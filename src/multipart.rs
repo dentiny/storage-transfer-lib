@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
     copy::CopyOutcome,
-    verify::{existing_metadata, verify_metadata},
+    verify::{ExistingPolicy, existing_metadata, verify_metadata},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -90,34 +90,54 @@ impl S3MultipartResume {
         task.metadata.content_length() > MIN_PART_SIZE
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn copy(
         &self,
         source: &Operator,
         destination: &Operator,
         task: &ObjectTask,
         config: &TransferConfig,
+        existing_policy: ExistingPolicy,
         http: &HttpConcurrencyLimitLayer,
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
-        let (metadata, existing) = tokio::try_join!(
-            async { source.stat(&task.path).await.map_err(Error::from) },
-            existing_metadata(destination, &task.path),
-        )?;
         let size = task.metadata.content_length();
-        if !metadata.is_file() || metadata.content_length() != size {
-            return Err(failure("source size changed before copying"));
-        }
-        if let Some(target) = existing {
-            if target.content_length() != size {
-                return Err(Error::ExistingObject {
-                    path: task.path.clone(),
-                    reason: "destination differs from the source".into(),
-                });
+        let metadata = if existing_policy == ExistingPolicy::Skip {
+            if let Some(target) = existing_metadata(destination, &task.path).await? {
+                if !target.is_file() {
+                    return Err(Error::ExistingObject {
+                        path: task.path.clone(),
+                        reason: "destination is not a file".into(),
+                    });
+                }
+                return Ok(CopyOutcome::SkippedExisting);
             }
-            verify_metadata(&task.path, &metadata, &target)?;
-            return Ok(CopyOutcome::SkippedExisting);
-        }
+            let metadata = source.stat(&task.path).await.map_err(Error::from)?;
+            if !metadata.is_file() || metadata.content_length() != size {
+                return Err(failure("source size changed before copying"));
+            }
+            metadata
+        } else {
+            let (metadata, existing) = tokio::try_join!(
+                async { source.stat(&task.path).await.map_err(Error::from) },
+                existing_metadata(destination, &task.path),
+            )?;
+            if !metadata.is_file() || metadata.content_length() != size {
+                return Err(failure("source size changed before copying"));
+            }
+            if let Some(target) = existing {
+                if target.content_length() != size {
+                    return Err(Error::ExistingObject {
+                        path: task.path.clone(),
+                        reason: "destination differs from the source".into(),
+                    });
+                }
+                verify_metadata(&task.path, &metadata, &target)?;
+                return Ok(CopyOutcome::SkippedExisting);
+            }
+            metadata
+        };
 
         let info = destination.info();
         let bucket = info.name();

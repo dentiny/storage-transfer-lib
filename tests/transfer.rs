@@ -320,6 +320,30 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
 }
 
 #[tokio::test]
+async fn skip_existing_skips_without_source_stat_or_metadata_verification() {
+    let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
+    let mut engine = bucket
+        .engine(TransferLimits::new(2, 1).unwrap())
+        .with_skip_existing()
+        .unwrap();
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 0);
+    assert_eq!(summary.copied_bytes, 0);
+    bucket.assert_destination_unchanged();
+    bucket.assert_source_requests(&[(0, 0)]);
+
+    for size in [17, BUFFER_SIZE + 13] {
+        let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 1).unwrap())
+            .with_skip_existing()
+            .unwrap();
+        assert_eq!(engine.run().await.unwrap().copied_objects, 0);
+        bucket.assert_destination_unchanged();
+    }
+}
+
+#[tokio::test]
 async fn transfers_bucket_with_shared_http_limit() {
     let sizes = [0, 17, 2048, BUFFER_SIZE + 13].repeat(2);
     for sizes in [&[][..], sizes.as_slice()] {

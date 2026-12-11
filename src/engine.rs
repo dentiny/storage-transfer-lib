@@ -12,6 +12,7 @@ use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
+use crate::verify::ExistingPolicy;
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -27,7 +28,7 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
     skip_links: bool,
-    resume: bool,
+    existing: ExistingPolicy,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
@@ -92,7 +93,7 @@ impl TransferEngine {
             stats,
             tolerate_errors: false,
             skip_links: true,
-            resume: false,
+            existing: ExistingPolicy::Fail,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
@@ -130,7 +131,23 @@ impl TransferEngine {
                 "checking existing objects requires destination stat".into(),
             ));
         }
-        self.resume = true;
+        self.existing = ExistingPolicy::Verify;
+        Ok(self)
+    }
+
+    /// Resume by skipping any destination object that already exists, without
+    /// fetching source metadata or verifying size/ETag/modification time.
+    /// Writes remain create-only.
+    ///
+    /// # Errors
+    /// The destination must support stat.
+    pub fn with_skip_existing(mut self) -> Result<Self> {
+        if !self.destination.info().capability().stat {
+            return Err(Error::Unsupported(
+                "checking existing objects requires destination stat".into(),
+            ));
+        }
+        self.existing = ExistingPolicy::Skip;
         Ok(self)
     }
 
@@ -249,7 +266,7 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
-            resume: self.resume,
+            existing: self.existing,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };

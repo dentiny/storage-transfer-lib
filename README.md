@@ -107,6 +107,10 @@ stat without reading object bodies. Skipped objects are reported as
 Writes remain create-only. The same check applies if a concurrent writer
 creates the object before the conditional write finishes.
 
+To skip any existing destination object without fetching source metadata or
+comparing size, ETag, or modification time, use `engine.with_skip_existing()?`.
+Writes remain create-only and skipped objects are reported as `skipped_existing`.
+
 ## Resume an interrupted S3 multipart upload
 
 Enable the optional `s3-multipart-resume` feature to reuse uploaded parts after

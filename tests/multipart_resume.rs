@@ -188,6 +188,14 @@ impl Fixture {
     }
 
     async fn run(&self, upload_id: Option<&str>) -> TransferResult<TransferProgress> {
+        self.run_with(upload_id, false).await
+    }
+
+    async fn run_with(
+        &self,
+        upload_id: Option<&str>,
+        skip_existing: bool,
+    ) -> TransferResult<TransferProgress> {
         let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
             S3::default()
@@ -224,12 +232,14 @@ impl Fixture {
             path: "large".into(),
             metadata: MetadataBuilder::file(SIZE as u64).build(),
         };
-        TransferEngine::new(source, destination, config)
+        let mut engine = TransferEngine::new(source, destination, config)
             .unwrap()
             .with_s3_multipart_resume(resume)
-            .unwrap()
-            .run_tasks(vec![task])
-            .await
+            .unwrap();
+        if skip_existing {
+            engine = engine.with_skip_existing().unwrap();
+        }
+        engine.run_tasks(vec![task]).await
     }
 }
 
@@ -292,4 +302,24 @@ async fn recognizes_completion_when_response_is_lost() {
     assert!(fixture.bucket.lock().unwrap().committed.is_some());
     assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, 0);
     assert_eq!(fixture.bucket.lock().unwrap().writes, [1, 2]);
+}
+
+#[tokio::test]
+async fn skip_existing_skips_existing_multipart_destination_even_when_size_differs() {
+    let fixture = Fixture::new(
+        Bucket {
+            committed: Some(vec![1; 128]),
+            ..Bucket::default()
+        },
+        &vec![9; SIZE],
+    )
+    .await;
+    // Default behavior fails when destination size differs from source.
+    assert!(fixture.run(None).await.is_err());
+
+    // with_skip_existing skips without failing or reading source.
+    let progress = fixture.run_with(None, true).await.unwrap();
+    assert_eq!(progress.copied_objects, 0);
+    assert_eq!(progress.read_bytes, 0);
+    assert_eq!(fixture.bucket.lock().unwrap().committed.as_deref(), Some(&[1u8; 128][..]));
 }
