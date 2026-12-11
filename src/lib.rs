@@ -27,3 +27,4 @@ pub use multipart::S3MultipartResume;
 pub use producer::BucketProducer;
 pub use stats::TransferStats;
 pub use transport::{HttpTransportConfig, with_http_transport, with_reqwest_client};
+pub use verify::ExistingPolicy;

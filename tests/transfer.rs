@@ -260,10 +260,9 @@ async fn copies_objects_in_bounded_ranges_with_one_http_permit() {
 async fn existing_destination_is_not_overwritten() {
     for size in [17, 2 * BUFFER_SIZE + 13] {
         let bucket = TestBucket::new(&[size], Fault::ExistingDestination);
-        assert!(
-            matches!(bucket.copy(0).await, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
-        );
+        assert!(bucket.copy(0).await.is_ok());
         bucket.assert_destination_unchanged();
+        bucket.assert_source_requests(&[(0, 0)]);
 
         // The mock tracks one multipart upload per object. Give the engine
         // its own fixture so it starts with a fresh upload and the same collision.
@@ -271,10 +270,9 @@ async fn existing_destination_is_not_overwritten() {
         let mut engine = bucket
             .engine(TransferLimits::new(1, 1).unwrap())
             .with_tolerate_errors(true);
-        assert!(
-            matches!(engine.run().await, Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::ConditionNotMatch)
-        );
+        assert_eq!(engine.run().await.unwrap().copied_objects, 0);
         bucket.assert_destination_unchanged();
+        bucket.assert_source_requests(&[(0, 0)]);
     }
 }
 
@@ -317,6 +315,27 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
     assert_eq!(engine.run().await.unwrap().copied_objects, 0);
     bucket.assert_destination_unchanged();
     bucket.assert_source_requests(&[(1, 0)]);
+}
+
+#[tokio::test]
+async fn default_skips_existing_without_source_stat_or_metadata_verification() {
+    let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
+    let mut engine = bucket
+        .engine(TransferLimits::new(2, 1).unwrap())
+        .with_existing_policy(storage_transfer_lib::ExistingPolicy::Skip)
+        .unwrap();
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 0);
+    assert_eq!(summary.copied_bytes, 0);
+    bucket.assert_destination_unchanged();
+    bucket.assert_source_requests(&[(0, 0)]);
+
+    for size in [17, BUFFER_SIZE + 13] {
+        let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
+        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+        assert_eq!(engine.run().await.unwrap().copied_objects, 0);
+        bucket.assert_destination_unchanged();
+    }
 }
 
 #[tokio::test]
@@ -510,7 +529,7 @@ async fn copies_relative_paths_between_directory_roots_and_reports_full_keys() {
 async fn prefixed_collisions_leave_destination_unchanged() {
     let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::ExistingDestination)
         .with_prefixes("raw/", "brightdata/");
-    assert!(bucket.copy(0).await.is_err());
+    assert!(bucket.copy(0).await.is_ok());
     bucket.assert_destination_unchanged();
 }
 

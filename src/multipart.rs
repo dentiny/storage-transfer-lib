@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
     copy::CopyOutcome,
-    verify::{existing_metadata, verify_metadata},
+    verify::{ExistingPolicy, ensure_file, existing_metadata, verify_metadata},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -90,21 +90,32 @@ impl S3MultipartResume {
         task.metadata.content_length() > MIN_PART_SIZE
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn copy(
         &self,
         source: &Operator,
         destination: &Operator,
         task: &ObjectTask,
         config: &TransferConfig,
+        existing_policy: ExistingPolicy,
         http: &HttpConcurrencyLimitLayer,
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
-        let (metadata, existing) = tokio::try_join!(
-            async { source.stat(&task.path).await.map_err(Error::from) },
-            existing_metadata(destination, &task.path),
-        )?;
         let size = task.metadata.content_length();
+        let (metadata, existing) = match existing_policy {
+            ExistingPolicy::Skip => match existing_metadata(destination, &task.path).await? {
+                Some(target) => {
+                    ensure_file(&task.path, &target)?;
+                    return Ok(CopyOutcome::SkippedExisting);
+                }
+                None => (source.stat(&task.path).await.map_err(Error::from)?, None),
+            },
+            ExistingPolicy::Verify => tokio::try_join!(
+                async { source.stat(&task.path).await.map_err(Error::from) },
+                existing_metadata(destination, &task.path),
+            )?,
+        };
         if !metadata.is_file() || metadata.content_length() != size {
             return Err(failure("source size changed before copying"));
         }

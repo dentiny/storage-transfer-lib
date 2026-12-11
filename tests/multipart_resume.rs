@@ -21,8 +21,8 @@ use opendal::{
     services::{Fs, S3},
 };
 use storage_transfer_lib::{
-    ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig, TransferEngine,
-    TransferProgress,
+    ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig,
+    TransferEngine, TransferProgress,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -188,6 +188,14 @@ impl Fixture {
     }
 
     async fn run(&self, upload_id: Option<&str>) -> TransferResult<TransferProgress> {
+        self.run_with(upload_id, ExistingPolicy::Skip).await
+    }
+
+    async fn run_with(
+        &self,
+        upload_id: Option<&str>,
+        policy: ExistingPolicy,
+    ) -> TransferResult<TransferProgress> {
         let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
             S3::default()
@@ -225,6 +233,8 @@ impl Fixture {
             metadata: MetadataBuilder::file(SIZE as u64).build(),
         };
         TransferEngine::new(source, destination, config)
+            .unwrap()
+            .with_existing_policy(policy)
             .unwrap()
             .with_s3_multipart_resume(resume)
             .unwrap()
@@ -292,4 +302,24 @@ async fn recognizes_completion_when_response_is_lost() {
     assert!(fixture.bucket.lock().unwrap().committed.is_some());
     assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, 0);
     assert_eq!(fixture.bucket.lock().unwrap().writes, [1, 2]);
+}
+
+#[tokio::test]
+async fn default_skips_existing_multipart_destination_even_when_size_differs() {
+    let fixture = Fixture::new(
+        Bucket {
+            committed: Some(vec![1; 128]),
+            ..Bucket::default()
+        },
+        &vec![9; SIZE],
+    )
+    .await;
+    // Default behavior skips without failing or reading source.
+    let progress = fixture.run(None).await.unwrap();
+    assert_eq!(progress.copied_objects, 0);
+    assert_eq!(progress.read_bytes, 0);
+    assert_eq!(fixture.bucket.lock().unwrap().committed.as_deref(), Some(&[1u8; 128][..]));
+
+    // Opt-in ExistingPolicy::Verify fails when destination size differs from source.
+    assert!(fixture.run_with(None, ExistingPolicy::Verify).await.is_err());
 }

@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy, validate_source_size};
-use crate::verify::{existing_metadata, verify_existing, verify_metadata};
+use crate::verify::{ExistingPolicy, ensure_file, existing_metadata, verify_existing, verify_metadata};
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
@@ -32,7 +32,7 @@ pub async fn copy_object(
         &with_policies(destination.clone().layer(layer), config),
         task,
         config,
-        false,
+        ExistingPolicy::Skip,
         None,
     )
     .await
@@ -44,14 +44,21 @@ pub(crate) async fn copy_prepared(
     destination: &Operator,
     task: &ObjectTask,
     config: &TransferConfig,
-    resume: bool,
+    existing_policy: ExistingPolicy,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    if resume && let Some(target) = existing_metadata(destination, &task.path).await? {
-        let metadata = source.stat(&task.path).await?;
-        verify_metadata(&task.path, &metadata, &target)?;
+    if destination.info().capability().stat
+        && let Some(target) = existing_metadata(destination, &task.path).await?
+    {
+        match existing_policy {
+            ExistingPolicy::Skip => ensure_file(&task.path, &target)?,
+            ExistingPolicy::Verify => {
+                let metadata = source.stat(&task.path).await?;
+                verify_metadata(&task.path, &metadata, &target)?;
+            }
+        }
         return Ok(CopyOutcome::SkippedExisting);
     }
     let pipeline = size > config.chunk_size as u64;
@@ -119,14 +126,14 @@ pub(crate) async fn copy_prepared(
     match write_result {
         Ok(()) => Ok(CopyOutcome::Copied),
         Err(Error::Storage(error))
-            if resume
-                && matches!(
-                    error.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-                ) =>
+            if matches!(
+                error.kind(),
+                ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+            ) =>
         {
-            // Check the object created by the concurrent writer.
-            if verify_existing(destination, &task.path, &metadata).await? {
+            if existing_policy == ExistingPolicy::Skip
+                || verify_existing(destination, &task.path, &metadata).await?
+            {
                 Ok(CopyOutcome::SkippedExisting)
             } else {
                 Err(error.into())
