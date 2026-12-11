@@ -4,7 +4,7 @@ use opendal::raw::normalize_path;
 use opendal::{Capability, EntryMode, ErrorKind, Operator};
 
 use crate::config::validate_limit;
-use crate::{Error, ObjectTask, Result, TransferConfig};
+use crate::{Error, ExistingPolicy, ObjectTask, Result, TransferConfig};
 
 // Reject ancestors and out-of-directory entries before scheduling more work.
 // Immediate children also ensure that a descendant cannot be visited twice.
@@ -46,7 +46,7 @@ pub(crate) fn validate_copy(
     config: &TransferConfig,
 ) -> Result<usize> {
     validate_object(task)?;
-    validate_operators(source, destination, config.chunk_size)?;
+    validate_operators(source, destination, config)?;
     object_write_chunk_size(
         task.metadata.content_length(),
         config.limits.max_parts(),
@@ -73,9 +73,9 @@ pub(crate) fn validate_source_size(
 pub(crate) fn validate_transfer(
     source: &Operator,
     destination: &Operator,
-    chunk_size: usize,
+    config: &TransferConfig,
 ) -> Result<()> {
-    validate_operators(source, destination, chunk_size)?;
+    validate_operators(source, destination, config)?;
     if !source.info().capability().list {
         return Err(Error::Unsupported(
             "source must support recursive listing".into(),
@@ -84,7 +84,11 @@ pub(crate) fn validate_transfer(
     Ok(())
 }
 
-fn validate_operators(source: &Operator, destination: &Operator, chunk_size: usize) -> Result<()> {
+fn validate_operators(
+    source: &Operator,
+    destination: &Operator,
+    config: &TransferConfig,
+) -> Result<()> {
     let read = source.info().capability();
     let write = destination.info().capability();
     if !read.read || !read.stat || !write.write || !write.write_with_if_not_exists {
@@ -92,7 +96,12 @@ fn validate_operators(source: &Operator, destination: &Operator, chunk_size: usi
             "source must support stat/read and destination must support create-only writes".into(),
         ));
     }
-    validate_writer(write, chunk_size)
+    if config.existing_policy == ExistingPolicy::Verify && !write.stat {
+        return Err(Error::Unsupported(
+            "checking existing objects requires destination stat".into(),
+        ));
+    }
+    validate_writer(write, config.chunk_size)
 }
 
 fn validate_object(task: &ObjectTask) -> Result<()> {

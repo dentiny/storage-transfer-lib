@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::{Error, Result};
+use crate::{Error, ExistingPolicy, Result};
 
 const DEFAULT_MAX_QUEUED_OBJECTS: usize = 1024;
 const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 64;
@@ -218,6 +218,7 @@ pub struct TransferConfig {
     pub timeout: TimeoutConfig,
     pub retry: RetryConfig,
     pub read: ReadConfig,
+    pub existing_policy: ExistingPolicy,
 }
 
 impl Default for TransferConfig {
@@ -228,6 +229,7 @@ impl Default for TransferConfig {
             timeout: TimeoutConfig::default(),
             retry: RetryConfig::default(),
             read: ReadConfig::default(),
+            existing_policy: ExistingPolicy::default(),
         }
     }
 }

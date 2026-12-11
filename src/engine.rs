@@ -28,7 +28,6 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
     skip_links: bool,
-    existing_policy: ExistingPolicy,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
@@ -80,7 +79,7 @@ impl TransferEngine {
 
     fn from_source(source: Source, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
-        validate_transfer(source.operator(), &destination, config.chunk_size)?;
+        validate_transfer(source.operator(), &destination, &config)?;
         let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
@@ -93,7 +92,6 @@ impl TransferEngine {
             stats,
             tolerate_errors: false,
             skip_links: true,
-            existing_policy: ExistingPolicy::Skip,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
@@ -131,7 +129,7 @@ impl TransferEngine {
                 "checking existing objects requires destination stat".into(),
             ));
         }
-        self.existing_policy = policy;
+        self.config.existing_policy = policy;
         Ok(self)
     }
 
@@ -260,7 +258,6 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
-            existing_policy: self.existing_policy,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };
