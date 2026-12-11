@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.18
+
+- Add public `ExistingPolicy` enum (`Skip` [default], `Verify`) in `TransferConfig::existing_policy` and `TransferEngine::with_existing_policy()`. By default, existing destination objects are skipped without fetching source metadata (`source.stat`) or verifying size/ETag/modification time while keeping create-only writes. (#58, #59)
+
 ## 0.3.17
 
 - Enable `reqwest`'s `hickory-dns` async resolver with in-process DNS caching in `HttpTransportConfig` (`hickory_dns: true` by default). (#57)
