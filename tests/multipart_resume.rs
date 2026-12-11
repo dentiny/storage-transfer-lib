@@ -21,8 +21,8 @@ use opendal::{
     services::{Fs, S3},
 };
 use storage_transfer_lib::{
-    ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig, TransferEngine,
-    TransferProgress,
+    ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig,
+    TransferEngine, TransferProgress,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -188,13 +188,13 @@ impl Fixture {
     }
 
     async fn run(&self, upload_id: Option<&str>) -> TransferResult<TransferProgress> {
-        self.run_with(upload_id, false).await
+        self.run_with(upload_id, ExistingPolicy::Skip).await
     }
 
     async fn run_with(
         &self,
         upload_id: Option<&str>,
-        verify_existing: bool,
+        policy: ExistingPolicy,
     ) -> TransferResult<TransferProgress> {
         let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
@@ -232,14 +232,14 @@ impl Fixture {
             path: "large".into(),
             metadata: MetadataBuilder::file(SIZE as u64).build(),
         };
-        let mut engine = TransferEngine::new(source, destination, config)
+        TransferEngine::new(source, destination, config)
+            .unwrap()
+            .with_existing_policy(policy)
             .unwrap()
             .with_s3_multipart_resume(resume)
-            .unwrap();
-        if verify_existing {
-            engine = engine.with_verify_existing().unwrap();
-        }
-        engine.run_tasks(vec![task]).await
+            .unwrap()
+            .run_tasks(vec![task])
+            .await
     }
 }
 
@@ -320,6 +320,6 @@ async fn default_skips_existing_multipart_destination_even_when_size_differs() {
     assert_eq!(progress.read_bytes, 0);
     assert_eq!(fixture.bucket.lock().unwrap().committed.as_deref(), Some(&[1u8; 128][..]));
 
-    // Opt-in with_verify_existing fails when destination size differs from source.
-    assert!(fixture.run_with(None, true).await.is_err());
+    // Opt-in ExistingPolicy::Verify fails when destination size differs from source.
+    assert!(fixture.run_with(None, ExistingPolicy::Verify).await.is_err());
 }

@@ -320,7 +320,10 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
 #[tokio::test]
 async fn default_skips_existing_without_source_stat_or_metadata_verification() {
     let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
-    let mut engine = bucket.engine(TransferLimits::new(2, 1).unwrap());
+    let mut engine = bucket
+        .engine(TransferLimits::new(2, 1).unwrap())
+        .with_existing_policy(storage_transfer_lib::ExistingPolicy::Skip)
+        .unwrap();
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 0);
     assert_eq!(summary.copied_bytes, 0);

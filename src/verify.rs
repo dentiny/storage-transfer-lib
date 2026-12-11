@@ -2,6 +2,18 @@ use opendal::{ErrorKind, Metadata, Operator};
 
 use crate::{Error, Result};
 
+/// How to handle destination objects that already exist.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExistingPolicy {
+    /// Skip existing destination objects without fetching source metadata or
+    /// comparing size, ETag, or modification time. Writes remain create-only.
+    #[default]
+    Skip,
+    /// Verify existing destination object metadata against the source before
+    /// skipping. Writes remain create-only.
+    Verify,
+}
+
 pub(crate) async fn verify_existing(
     destination: &Operator,
     path: &str,
@@ -28,7 +40,18 @@ pub(crate) async fn existing_metadata(
     }
 }
 
+pub(crate) fn ensure_file(path: &str, target: &Metadata) -> Result<()> {
+    if !target.is_file() {
+        return Err(Error::ExistingObject {
+            path: path.to_owned(),
+            reason: "destination is not a file".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_metadata(path: &str, source: &Metadata, target: &Metadata) -> Result<()> {
+    ensure_file(path, target)?;
     if let Some(reason) = metadata_mismatch(source, target) {
         return Err(Error::ExistingObject {
             path: path.to_owned(),

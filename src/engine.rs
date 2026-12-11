@@ -12,6 +12,7 @@ use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
+use crate::verify::ExistingPolicy;
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -27,7 +28,7 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
     skip_links: bool,
-    verify_existing: bool,
+    existing_policy: ExistingPolicy,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
@@ -92,7 +93,7 @@ impl TransferEngine {
             stats,
             tolerate_errors: false,
             skip_links: true,
-            verify_existing: false,
+            existing_policy: ExistingPolicy::Skip,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
@@ -119,20 +120,29 @@ impl TransferEngine {
         self
     }
 
-    /// Verify existing destination object metadata instead of blindly skipping
-    /// existing destination objects. If either ETag is unavailable, skip the
-    /// existing object. Writes remain create-only.
+    /// Configure how existing destination objects are handled.
+    /// Defaults to [`ExistingPolicy::Skip`]. Writes remain create-only.
     ///
     /// # Errors
-    /// The destination must support stat.
-    pub fn with_verify_existing(mut self) -> Result<Self> {
-        if !self.destination.info().capability().stat {
+    /// [`ExistingPolicy::Verify`] requires the destination to support stat.
+    pub fn with_existing_policy(mut self, policy: ExistingPolicy) -> Result<Self> {
+        if policy == ExistingPolicy::Verify && !self.destination.info().capability().stat {
             return Err(Error::Unsupported(
                 "checking existing objects requires destination stat".into(),
             ));
         }
-        self.verify_existing = true;
+        self.existing_policy = policy;
         Ok(self)
+    }
+
+    /// Verify existing destination object metadata instead of blindly skipping
+    /// existing destination objects. Shorthand for
+    /// [`Self::with_existing_policy`] with [`ExistingPolicy::Verify`].
+    ///
+    /// # Errors
+    /// The destination must support stat.
+    pub fn with_verify_existing(self) -> Result<Self> {
+        self.with_existing_policy(ExistingPolicy::Verify)
     }
 
     /// Enable restart-safe multipart for large objects on an S3 destination.
@@ -250,7 +260,7 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
-            verify_existing: self.verify_existing,
+            existing_policy: self.existing_policy,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };
