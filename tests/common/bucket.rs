@@ -226,7 +226,10 @@ impl TestBucket {
                 Some(b"original destination data".as_slice())
             );
             assert!(!object.completed);
-            assert_eq!(object.aborted, size > self.chunk_size);
+            assert_eq!(
+                object.aborted,
+                matches!(self.fault, Fault::ConcurrentDestination) && size > self.chunk_size
+            );
         }
         assert_eq!(state.ongoing, 0);
     }

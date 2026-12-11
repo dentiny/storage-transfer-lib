@@ -2,14 +2,6 @@ use opendal::{ErrorKind, Metadata, Operator};
 
 use crate::{Error, Result};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum ExistingPolicy {
-    #[default]
-    Fail,
-    Verify,
-    Skip,
-}
-
 pub(crate) async fn verify_existing(
     destination: &Operator,
     path: &str,

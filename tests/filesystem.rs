@@ -161,7 +161,7 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
         let mut engine =
             TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
                 .unwrap();
-        assert!(engine.run().await.is_err());
+        assert_eq!(engine.run().await.unwrap().copied_objects, 0);
         assert_eq!(
             destination.read("file").await.unwrap().to_bytes().as_ref(),
             b"original"

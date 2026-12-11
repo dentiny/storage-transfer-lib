@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
     copy::CopyOutcome,
-    verify::{ExistingPolicy, existing_metadata, verify_metadata},
+    verify::{existing_metadata, verify_metadata},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -97,13 +97,13 @@ impl S3MultipartResume {
         destination: &Operator,
         task: &ObjectTask,
         config: &TransferConfig,
-        existing_policy: ExistingPolicy,
+        verify: bool,
         http: &HttpConcurrencyLimitLayer,
         progress: &watch::Sender<TransferProgress>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
         let size = task.metadata.content_length();
-        let metadata = if existing_policy == ExistingPolicy::Skip {
+        let metadata = if !verify {
             if let Some(target) = existing_metadata(destination, &task.path).await? {
                 if !target.is_file() {
                     return Err(Error::ExistingObject {

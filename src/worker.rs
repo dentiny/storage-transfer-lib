@@ -6,7 +6,6 @@ use tokio::sync::{Mutex, mpsc, watch};
 use crate::copy::{CopyOutcome, copy_prepared};
 use crate::report::Report;
 use crate::stats::Stats;
-use crate::verify::ExistingPolicy;
 
 #[cfg(feature = "s3-multipart-resume")]
 use crate::{HttpConcurrencyLimitLayer, S3MultipartResume};
@@ -22,7 +21,7 @@ pub(crate) struct CopyWorker {
     pub stats: Stats,
     pub report: Option<Report>,
     pub tolerate_errors: bool,
-    pub existing: ExistingPolicy,
+    pub verify_existing: bool,
     #[cfg(feature = "s3-multipart-resume")]
     pub multipart: Option<(S3MultipartResume, HttpConcurrencyLimitLayer)>,
 }
@@ -39,7 +38,7 @@ impl CopyWorker {
                     &self.destination,
                     task,
                     &self.config,
-                    self.existing,
+                    self.verify_existing,
                     http,
                     &self.progress,
                 )
@@ -50,7 +49,7 @@ impl CopyWorker {
             &self.destination,
             task,
             &self.config,
-            self.existing,
+            self.verify_existing,
             Some(&self.progress),
         )
         .await

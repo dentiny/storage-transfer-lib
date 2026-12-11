@@ -12,7 +12,6 @@ use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
-use crate::verify::ExistingPolicy;
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -28,7 +27,7 @@ pub struct TransferEngine {
     stats: watch::Sender<TransferStats>,
     tolerate_errors: bool,
     skip_links: bool,
-    existing: ExistingPolicy,
+    verify_existing: bool,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
@@ -93,7 +92,7 @@ impl TransferEngine {
             stats,
             tolerate_errors: false,
             skip_links: true,
-            existing: ExistingPolicy::Fail,
+            verify_existing: false,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
@@ -120,8 +119,9 @@ impl TransferEngine {
         self
     }
 
-    /// Resume by checking existing destination object metadata. If either ETag
-    /// is unavailable, skip the existing object. Writes remain create-only.
+    /// Verify existing destination object metadata instead of blindly skipping
+    /// existing destination objects. If either ETag is unavailable, skip the
+    /// existing object. Writes remain create-only.
     ///
     /// # Errors
     /// The destination must support stat.
@@ -131,23 +131,7 @@ impl TransferEngine {
                 "checking existing objects requires destination stat".into(),
             ));
         }
-        self.existing = ExistingPolicy::Verify;
-        Ok(self)
-    }
-
-    /// Resume by skipping any destination object that already exists, without
-    /// fetching source metadata or verifying size/ETag/modification time.
-    /// Writes remain create-only.
-    ///
-    /// # Errors
-    /// The destination must support stat.
-    pub fn with_skip_existing(mut self) -> Result<Self> {
-        if !self.destination.info().capability().stat {
-            return Err(Error::Unsupported(
-                "checking existing objects requires destination stat".into(),
-            ));
-        }
-        self.existing = ExistingPolicy::Skip;
+        self.verify_existing = true;
         Ok(self)
     }
 
@@ -266,7 +250,7 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
-            existing: self.existing,
+            verify_existing: self.verify_existing,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };

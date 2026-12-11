@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy, validate_source_size};
-use crate::verify::{ExistingPolicy, existing_metadata, verify_existing, verify_metadata};
+use crate::verify::{existing_metadata, verify_existing, verify_metadata};
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
@@ -32,7 +32,7 @@ pub async fn copy_object(
         &with_policies(destination.clone().layer(layer), config),
         task,
         config,
-        ExistingPolicy::Fail,
+        false,
         None,
     )
     .await
@@ -44,31 +44,24 @@ pub(crate) async fn copy_prepared(
     destination: &Operator,
     task: &ObjectTask,
     config: &TransferConfig,
-    existing: ExistingPolicy,
+    verify: bool,
     progress: Option<&watch::Sender<TransferProgress>>,
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    match existing {
-        ExistingPolicy::Fail => {}
-        ExistingPolicy::Verify => {
-            if let Some(target) = existing_metadata(destination, &task.path).await? {
-                let metadata = source.stat(&task.path).await?;
-                verify_metadata(&task.path, &metadata, &target)?;
-                return Ok(CopyOutcome::SkippedExisting);
-            }
+    if destination.info().capability().stat
+        && let Some(target) = existing_metadata(destination, &task.path).await?
+    {
+        if verify {
+            let metadata = source.stat(&task.path).await?;
+            verify_metadata(&task.path, &metadata, &target)?;
+        } else if !target.is_file() {
+            return Err(Error::ExistingObject {
+                path: task.path.clone(),
+                reason: "destination is not a file".into(),
+            });
         }
-        ExistingPolicy::Skip => {
-            if let Some(target) = existing_metadata(destination, &task.path).await? {
-                if !target.is_file() {
-                    return Err(Error::ExistingObject {
-                        path: task.path.clone(),
-                        reason: "destination is not a file".into(),
-                    });
-                }
-                return Ok(CopyOutcome::SkippedExisting);
-            }
-        }
+        return Ok(CopyOutcome::SkippedExisting);
     }
     let pipeline = size > config.chunk_size as u64;
     // When pipelining multi-chunk objects, split the caller's prefetch budget
@@ -135,23 +128,20 @@ pub(crate) async fn copy_prepared(
     match write_result {
         Ok(()) => Ok(CopyOutcome::Copied),
         Err(Error::Storage(error))
-            if matches!(existing, ExistingPolicy::Verify | ExistingPolicy::Skip)
-                && matches!(
-                    error.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-                ) =>
+            if matches!(
+                error.kind(),
+                ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+            ) =>
         {
-            match existing {
-                ExistingPolicy::Skip => Ok(CopyOutcome::SkippedExisting),
-                ExistingPolicy::Verify => {
-                    // Check the object created by the concurrent writer.
-                    if verify_existing(destination, &task.path, &metadata).await? {
-                        Ok(CopyOutcome::SkippedExisting)
-                    } else {
-                        Err(error.into())
-                    }
+            if verify {
+                // Check the object created by the concurrent writer.
+                if verify_existing(destination, &task.path, &metadata).await? {
+                    Ok(CopyOutcome::SkippedExisting)
+                } else {
+                    Err(error.into())
                 }
-                ExistingPolicy::Fail => unreachable!(),
+            } else {
+                Ok(CopyOutcome::SkippedExisting)
             }
         }
         Err(error) => Err(error),

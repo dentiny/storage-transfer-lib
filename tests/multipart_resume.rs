@@ -194,7 +194,7 @@ impl Fixture {
     async fn run_with(
         &self,
         upload_id: Option<&str>,
-        skip_existing: bool,
+        verify_existing: bool,
     ) -> TransferResult<TransferProgress> {
         let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
@@ -236,8 +236,8 @@ impl Fixture {
             .unwrap()
             .with_s3_multipart_resume(resume)
             .unwrap();
-        if skip_existing {
-            engine = engine.with_skip_existing().unwrap();
+        if verify_existing {
+            engine = engine.with_verify_existing().unwrap();
         }
         engine.run_tasks(vec![task]).await
     }
@@ -305,7 +305,7 @@ async fn recognizes_completion_when_response_is_lost() {
 }
 
 #[tokio::test]
-async fn skip_existing_skips_existing_multipart_destination_even_when_size_differs() {
+async fn default_skips_existing_multipart_destination_even_when_size_differs() {
     let fixture = Fixture::new(
         Bucket {
             committed: Some(vec![1; 128]),
@@ -314,12 +314,12 @@ async fn skip_existing_skips_existing_multipart_destination_even_when_size_diffe
         &vec![9; SIZE],
     )
     .await;
-    // Default behavior fails when destination size differs from source.
-    assert!(fixture.run(None).await.is_err());
-
-    // with_skip_existing skips without failing or reading source.
-    let progress = fixture.run_with(None, true).await.unwrap();
+    // Default behavior skips without failing or reading source.
+    let progress = fixture.run(None).await.unwrap();
     assert_eq!(progress.copied_objects, 0);
     assert_eq!(progress.read_bytes, 0);
     assert_eq!(fixture.bucket.lock().unwrap().committed.as_deref(), Some(&[1u8; 128][..]));
+
+    // Opt-in with_verify_existing fails when destination size differs from source.
+    assert!(fixture.run_with(None, true).await.is_err());
 }
