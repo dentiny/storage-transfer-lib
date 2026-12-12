@@ -140,7 +140,7 @@ impl S3MultipartResume {
         let info = destination.info();
         let bucket = info.name();
         let key = format!("{}{}", info.root().trim_start_matches('/'), task.path);
-        let max_parts = config.limits.max_parts().get().min(MAX_PARTS);
+        let max_parts = config.limits.max_parts.min(MAX_PARTS);
         let default_part_size = MIN_PART_SIZE
             .max((config.chunk_size as u64).min(size))
             .max(size.div_ceil(max_parts));
@@ -185,7 +185,7 @@ impl S3MultipartResume {
                 &mut completed,
                 config.read.concurrency,
                 config.read.prefetch,
-                config.limits.write_concurrency(),
+                config.limits.effective_write_concurrency(),
                 progress,
             )
             .await?;

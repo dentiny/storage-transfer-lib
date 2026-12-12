@@ -46,7 +46,7 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         validate_transfer(&source, &destination, &config)?;
-        let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
+        let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
@@ -126,7 +126,7 @@ impl TransferEngine {
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
         let layer = self.http_limit.clone().with_stats(stats.clone());
-        let total_http = self.config.limits.max_ongoing_http_requests();
+        let total_http = self.config.limits.max_ongoing_http_requests;
         // When the HTTP budget is large enough, reserve a slice of permits so
         // fast destination writes are never starved in FIFO order behind slow
         // WAN source reads, while still enforcing the single shared HTTP limit.
@@ -134,7 +134,7 @@ impl TransferEngine {
             let write_reserve = self
                 .config
                 .limits
-                .write_concurrency()
+                .effective_write_concurrency()
                 .min(total_http / 4)
                 .max(1);
             layer.with_side_cap(total_http - write_reserve)
@@ -185,7 +185,7 @@ impl TransferEngine {
             dest_cache,
             copier,
         };
-        for _ in 0..self.config.limits.worker_count() {
+        for _ in 0..self.config.limits.effective_copy_concurrency() {
             tasks.spawn(worker.clone().run());
         }
 

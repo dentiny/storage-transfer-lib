@@ -11,6 +11,14 @@ use storage_transfer_lib::{
     TransferProgress, copy_object,
 };
 
+fn limits(max_queued_objects: usize, max_ongoing_http_requests: usize) -> TransferLimits {
+    TransferLimits {
+        max_queued_objects,
+        max_ongoing_http_requests,
+        ..TransferLimits::default()
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn multipart_timeout_reports_write_phase_and_aborts_upload() {
     let size = 2 * BUFFER_SIZE + 1;
@@ -49,7 +57,7 @@ async fn multipart_timeout_reports_write_phase_and_aborts_upload() {
 async fn copies_an_explicit_manifest_without_listing_the_source() {
     let sizes = [17, BUFFER_SIZE + 1];
     let bucket = TestBucket::new(&sizes, Fault::None);
-    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+    let mut engine = bucket.engine(limits(1, 1));
     let tasks = sizes.into_iter().enumerate().map(|(i, size)| ObjectTask {
         path: format!("objects/{i}"),
         metadata: MetadataBuilder::file(size as u64).build(),
@@ -72,7 +80,7 @@ async fn reports_failed_and_copied_manifest_objects_without_listing() {
     let report = directory.path().join("report.jsonl");
     let mut engine = bucket
         .engine_with_config(TransferConfig {
-            limits: TransferLimits::new(1, 1).unwrap(),
+            limits: limits(1, 1),
             tolerate_errors: true,
             ..TransferConfig::default()
         })
@@ -108,7 +116,7 @@ async fn reports_failed_and_copied_manifest_objects_without_listing() {
 #[tokio::test]
 async fn rejects_out_of_scope_manifest_paths() {
     let bucket = TestBucket::new(&[17], Fault::None);
-    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+    let mut engine = bucket.engine(limits(1, 1));
     let progress = engine.subscribe();
     let result = engine
         .run_tasks(vec![ObjectTask {
@@ -124,7 +132,7 @@ async fn rejects_out_of_scope_manifest_paths() {
 #[tokio::test]
 async fn reads_ahead_of_a_slow_writer_with_bounded_buffers() {
     let config = TransferConfig {
-        limits: TransferLimits::new(1, 3).unwrap(),
+        limits: limits(1, 3),
         chunk_size: 5 * 1024 * 1024,
         read: ReadConfig {
             concurrency: 2,
@@ -165,7 +173,7 @@ async fn concurrent_reads_preserve_order_and_share_the_http_limit() {
     for (concurrency, prefetch) in [(4, 0), (2, 3)] {
         let bucket = TestBucket::new(&[4 * BUFFER_SIZE + 13], Fault::ConcurrentRead);
         let mut engine = bucket.engine_with_config(TransferConfig {
-            limits: TransferLimits::new(1, 2).unwrap(),
+            limits: limits(1, 2),
             read: ReadConfig {
                 concurrency,
                 prefetch,
@@ -189,7 +197,7 @@ async fn read_ahead_with_one_http_permit_does_not_deadlock() {
         bucket.copy_with_config(
             0,
             TransferConfig {
-                limits: TransferLimits::new(1, 1).unwrap(),
+                limits: limits(1, 1),
                 read: ReadConfig {
                     concurrency: 4,
                     prefetch: 2,
@@ -265,7 +273,7 @@ async fn existing_destination_is_not_overwritten() {
         // its own fixture so it starts with a fresh upload and the same collision.
         let bucket = TestBucket::new(&[size], Fault::ExistingDestination);
         let mut engine = bucket.engine_with_config(TransferConfig {
-            limits: TransferLimits::new(1, 1).unwrap(),
+            limits: limits(1, 1),
             tolerate_errors: true,
             ..TransferConfig::default()
         });
@@ -282,7 +290,7 @@ async fn resume_accepts_an_object_created_after_the_destination_check() {
     for size in [17, BUFFER_SIZE + 13] {
         let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
         let mut engine = bucket.engine_with_config(TransferConfig {
-            limits: TransferLimits::new(1, 1).unwrap(),
+            limits: limits(1, 1),
             existing_policy: ExistingPolicy::Verify(ExistingLookup::Stat),
             ..TransferConfig::default()
         });
@@ -296,7 +304,7 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
     use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
 
     for resume in [false, true] {
-        let limits = TransferLimits::new(2, 1).unwrap();
+        let limits = limits(2, 1);
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], Fault::None);
         let mut engine = bucket.engine_with_config(TransferConfig {
             limits,
@@ -316,7 +324,7 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
 
     let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
     let mut engine = bucket.engine_with_config(TransferConfig {
-        limits: TransferLimits::new(2, 1).unwrap(),
+        limits: limits(2, 1),
         existing_policy: ExistingPolicy::Verify(ExistingLookup::Stat),
         ..TransferConfig::default()
     });
@@ -331,7 +339,7 @@ async fn default_skips_existing_without_source_stat_or_metadata_verification() {
 
     let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
     let mut engine = bucket.engine_with_config(TransferConfig {
-        limits: TransferLimits::new(2, 1).unwrap(),
+        limits: limits(2, 1),
         existing_policy: ExistingPolicy::Skip(ExistingLookup::Stat),
         ..TransferConfig::default()
     });
@@ -343,7 +351,7 @@ async fn default_skips_existing_without_source_stat_or_metadata_verification() {
 
     for size in [17, BUFFER_SIZE + 13] {
         let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
-        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+        let mut engine = bucket.engine(limits(1, 1));
         assert_eq!(engine.run().await.unwrap().copied_objects, 0);
         bucket.assert_destination_unchanged();
     }
@@ -355,14 +363,14 @@ async fn existing_policy_overwrite_and_list_lookup() {
 
     let sizes = vec![17; 50];
     let config = |existing_policy| TransferConfig {
-        limits: TransferLimits::new(8, 8).unwrap(),
+        limits: limits(8, 8),
         existing_policy,
         ..TransferConfig::default()
     };
 
     // Default (Skip(Stat)) uses per-object destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
-    let mut engine = bucket.engine(TransferLimits::new(8, 8).unwrap());
+    let mut engine = bucket.engine(limits(8, 8));
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 0);
     bucket.assert_destination_lookup_requests(0, 50);
@@ -409,7 +417,7 @@ async fn transfers_bucket_with_shared_http_limit() {
     for sizes in [&[][..], sizes.as_slice()] {
         for (queue_size, http_limit) in [(1, 1), (2, 3)] {
             let bucket = TestBucket::new(sizes, Fault::None);
-            let mut engine = bucket.engine(TransferLimits::new(queue_size, http_limit).unwrap());
+            let mut engine = bucket.engine(limits(queue_size, http_limit));
             let progress = engine.subscribe();
             let summary = engine.run().await.unwrap();
             assert_eq!(
@@ -432,7 +440,7 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
     for fault in [Fault::Listing, Fault::Copy, Fault::Panic] {
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], fault);
         let mut engine = bucket.engine_with_config(TransferConfig {
-            limits: TransferLimits::new(1, 2).unwrap(),
+            limits: limits(1, 2),
             tolerate_errors: matches!(fault, Fault::Listing),
             ..TransferConfig::default()
         });
@@ -452,7 +460,7 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
 async fn tolerates_permission_denied_on_one_object_and_copies_the_rest() {
     let bucket = TestBucket::new(&[17, 18], Fault::Copy);
     let mut engine = bucket.engine_with_config(TransferConfig {
-        limits: TransferLimits::new(1, 1).unwrap(),
+        limits: limits(1, 1),
         tolerate_errors: true,
         ..TransferConfig::default()
     });
@@ -466,7 +474,7 @@ async fn tolerates_permission_denied_on_one_object_and_copies_the_rest() {
 async fn retries_both_operators() {
     for size in [17, BUFFER_SIZE + 13] {
         let bucket = TestBucket::new(&[size], Fault::Throttled);
-        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+        let mut engine = bucket.engine(limits(1, 1));
         let summary = engine.run().await.unwrap();
         assert_eq!(summary.copied_objects, 1);
         assert_eq!(summary.read_bytes, size as u64);
@@ -478,7 +486,7 @@ async fn retries_both_operators() {
 #[tokio::test(start_paused = true)]
 async fn retries_sustained_multipart_throttling() {
     let bucket = TestBucket::new(&[BUFFER_SIZE + 13], Fault::MultipartThrottled);
-    let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+    let mut engine = bucket.engine(limits(1, 1));
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 1);
     bucket.assert_completed(1);
@@ -489,7 +497,7 @@ async fn retries_sustained_multipart_throttling() {
 async fn write_failure_attempts_cleanup_and_preserves_first_error() {
     for fault in [Fault::AbortDenied, Fault::AbortHang] {
         let bucket = TestBucket::new(&[BUFFER_SIZE + 13, 17, 17, 17], fault);
-        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
+        let mut engine = bucket.engine(limits(1, 1));
         let error = engine.run().await.unwrap_err();
         assert!(
             matches!(error, Error::Storage(error) if error.kind() == opendal::ErrorKind::PermissionDenied)
@@ -517,9 +525,7 @@ async fn reports_completed_and_incomplete_objects() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("report.jsonl");
         let bucket = TestBucket::new(&[17], fault);
-        let mut engine = bucket
-            .engine(TransferLimits::new(1, 1).unwrap())
-            .with_report(&path);
+        let mut engine = bucket.engine(limits(1, 1)).with_report(&path);
         let result = engine.run().await;
         match fault {
             Fault::None => assert_eq!(result.unwrap().copied_objects, 1),
@@ -563,9 +569,7 @@ async fn copies_relative_paths_between_directory_roots_and_reports_full_keys() {
             .with_prefixes(source, destination);
         let directory = tempfile::tempdir().unwrap();
         let report = directory.path().join("report.jsonl");
-        let mut engine = bucket
-            .engine(TransferLimits::new(1, 1).unwrap())
-            .with_report(&report);
+        let mut engine = bucket.engine(limits(1, 1)).with_report(&report);
         let summary = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run())
             .await
             .expect("directory copy deadlocked")
@@ -667,12 +671,13 @@ async fn rejects_invalid_chunk_sizes_and_excess_object_size_before_io() {
 async fn high_copy_concurrency_and_write_headroom_respect_shared_http_limit() {
     let sizes = vec![17; 80];
     let bucket = TestBucket::new(&sizes, Fault::None);
-    let limits = TransferLimits::new(128, 64)
-        .unwrap()
-        .with_copy_concurrency(64)
-        .unwrap()
-        .with_write_concurrency(4)
-        .unwrap();
+    let limits = TransferLimits {
+        max_queued_objects: 128,
+        max_ongoing_http_requests: 64,
+        copy_concurrency: Some(64),
+        write_concurrency: 4,
+        ..TransferLimits::default()
+    };
     let config = TransferConfig {
         limits,
         read: ReadConfig {

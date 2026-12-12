@@ -168,7 +168,11 @@ impl TestBucket {
         self.copy_with_config(
             index,
             TransferConfig {
-                limits: TransferLimits::new(1, 1).unwrap(),
+                limits: TransferLimits {
+                    max_queued_objects: 1,
+                    max_ongoing_http_requests: 1,
+                    ..TransferLimits::default()
+                },
                 chunk_size: self.chunk_size,
                 ..TransferConfig::default()
             },

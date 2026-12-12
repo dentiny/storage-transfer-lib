@@ -47,7 +47,7 @@ pub async fn copy_object(
     config: &TransferConfig,
 ) -> Result<()> {
     validate_config(config)?;
-    let layer = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
+    let layer = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
     let source = config.apply_policies(source.clone().layer(layer.clone()));
     let destination = config.apply_policies(destination.clone().layer(layer));
     let ctx = CopyContext {
@@ -126,7 +126,7 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
     };
     validate_source_size(size, metadata.content_length(), first.is_some())?;
     let write = WriteOptions {
-        concurrent: config.limits.write_concurrency(),
+        concurrent: config.limits.effective_write_concurrency(),
         ..write_options(
             &metadata,
             destination.info().capability(),

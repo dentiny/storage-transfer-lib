@@ -45,13 +45,13 @@ impl BucketProducer {
         lister: Box<dyn DirectoryLister>,
         limits: TransferLimits,
     ) -> (Self, mpsc::Receiver<ObjectTask>) {
-        let (sender, receiver) = mpsc::channel(limits.max_queued_objects());
+        let (sender, receiver) = mpsc::channel(limits.max_queued_objects.max(1));
         (
             Self {
                 lister,
                 sender,
-                list_page_size: limits.list_page_size(),
-                list_concurrency: limits.list_concurrency(),
+                list_page_size: limits.list_page_size().max(1),
+                list_concurrency: limits.list_concurrency.max(1),
                 progress: None,
                 stats: None,
                 tolerate_errors: false,
