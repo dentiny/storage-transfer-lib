@@ -1,15 +1,15 @@
+use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use opendal::options::{ReaderOptions, WriteOptions};
 use opendal::{Buffer, Capability, ErrorKind, Metadata, Operator, Writer};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::dest_cache::DestinationDirCache;
-use crate::operator::with_policies;
-use crate::validation::{validate_config, validate_copy, validate_source_size};
-use crate::verify::{
-    ExistingPolicy, ensure_file, lookup_existing, verify_existing, verify_metadata,
+use crate::existing::{
+    DestinationDirCache, ExistingPolicy, ensure_file, lookup_existing, verify_existing,
+    verify_metadata,
 };
+use crate::validation::{validate_config, validate_copy, validate_source_size};
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
@@ -17,6 +17,24 @@ use crate::{
 pub(crate) enum CopyOutcome {
     Copied,
     SkippedExisting,
+}
+
+pub(crate) struct CopyContext<'a> {
+    pub source: &'a Operator,
+    pub destination: &'a Operator,
+    pub config: &'a TransferConfig,
+    pub progress: Option<&'a watch::Sender<TransferProgress>>,
+    pub dest_cache: Option<&'a DestinationDirCache>,
+}
+
+pub(crate) trait ObjectCopier: Send + Sync {
+    fn handles(&self, task: &ObjectTask) -> bool;
+
+    fn copy<'a>(
+        &'a self,
+        ctx: &'a CopyContext<'a>,
+        task: &'a ObjectTask,
+    ) -> BoxFuture<'a, Result<CopyOutcome>>;
 }
 
 /// Copies a single object using the retry and timeout policies in `config`.
@@ -30,26 +48,26 @@ pub async fn copy_object(
 ) -> Result<()> {
     validate_config(config)?;
     let layer = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
-    copy_prepared(
-        &with_policies(source.clone().layer(layer.clone()), config),
-        &with_policies(destination.clone().layer(layer), config),
-        task,
+    let source = config.apply_policies(source.clone().layer(layer.clone()));
+    let destination = config.apply_policies(destination.clone().layer(layer));
+    let ctx = CopyContext {
+        source: &source,
+        destination: &destination,
         config,
-        None,
-        None,
-    )
-    .await
-    .map(|_| ())
+        progress: None,
+        dest_cache: None,
+    };
+    copy_prepared(&ctx, task).await.map(|_| ())
 }
 
-pub(crate) async fn copy_prepared(
-    source: &Operator,
-    destination: &Operator,
-    task: &ObjectTask,
-    config: &TransferConfig,
-    progress: Option<&watch::Sender<TransferProgress>>,
-    dest_cache: Option<&DestinationDirCache>,
-) -> Result<CopyOutcome> {
+pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> Result<CopyOutcome> {
+    let CopyContext {
+        source,
+        destination,
+        config,
+        progress,
+        dest_cache,
+    } = *ctx;
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
     if let Some(lookup) = config.existing_policy.lookup()

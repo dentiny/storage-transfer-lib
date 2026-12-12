@@ -7,7 +7,6 @@ use ::opendal::raw::new_std_io_error;
 use ::opendal::{EntryMode, Metadata, Operator};
 use futures_util::{StreamExt, TryStreamExt, future::BoxFuture};
 
-use crate::operator::with_policies;
 use crate::validation::validate_child;
 use crate::{Result, TransferConfig};
 
@@ -26,7 +25,7 @@ impl LocalFsLister {
         // follow unknown entries before we can resolve them against the root.
         let lister = Operator::from_parts(source.context().clone(), source.base_service().clone());
         Self {
-            source: with_policies(lister, config),
+            source: config.apply_policies(lister),
             root: PathBuf::from(source.info().root()),
             skip_links,
         }

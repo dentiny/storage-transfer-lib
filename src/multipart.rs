@@ -6,15 +6,14 @@ use aws_sdk_s3::{
     primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart},
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use opendal::{Buffer, Metadata, Operator};
 use tokio::sync::watch;
 
 use crate::{
-    Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
-    copy::CopyOutcome,
-    dest_cache::DestinationDirCache,
-    verify::{ExistingPolicy, ensure_file, lookup_existing, verify_metadata},
+    Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferProgress,
+    copy::{CopyContext, CopyOutcome, ObjectCopier},
+    existing::{ExistingPolicy, ensure_file, lookup_existing, verify_metadata},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -87,21 +86,23 @@ impl S3MultipartResume {
         Ok(())
     }
 
-    pub(crate) fn covers(&self, task: &ObjectTask) -> bool {
-        task.metadata.content_length() > MIN_PART_SIZE
+    pub(crate) fn into_copier(self, http: HttpConcurrencyLimitLayer) -> MultipartCopier {
+        MultipartCopier { resume: self, http }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn copy(
+    async fn copy(
         &self,
-        source: &Operator,
-        destination: &Operator,
+        ctx: &CopyContext<'_>,
         task: &ObjectTask,
-        config: &TransferConfig,
         http: &HttpConcurrencyLimitLayer,
-        progress: &watch::Sender<TransferProgress>,
-        dest_cache: Option<&DestinationDirCache>,
     ) -> Result<CopyOutcome> {
+        let CopyContext {
+            source,
+            destination,
+            config,
+            progress,
+            dest_cache,
+        } = *ctx;
         crate::validation::validate_copy(source, destination, task, config)?;
         let size = task.metadata.content_length();
         let (metadata, existing) = match config.existing_policy {
@@ -192,6 +193,25 @@ impl S3MultipartResume {
             .complete(&session, completed, config.existing_policy.is_create_only())
             .await?;
         Ok(CopyOutcome::Copied)
+    }
+}
+
+pub(crate) struct MultipartCopier {
+    resume: S3MultipartResume,
+    http: HttpConcurrencyLimitLayer,
+}
+
+impl ObjectCopier for MultipartCopier {
+    fn handles(&self, task: &ObjectTask) -> bool {
+        task.metadata.content_length() > MIN_PART_SIZE
+    }
+
+    fn copy<'a>(
+        &'a self,
+        ctx: &'a CopyContext<'a>,
+        task: &'a ObjectTask,
+    ) -> BoxFuture<'a, Result<CopyOutcome>> {
+        Box::pin(self.resume.copy(ctx, task, &self.http))
     }
 }
 
@@ -367,7 +387,7 @@ impl Upload<'_> {
         read_concurrency: usize,
         read_prefetch: usize,
         write_concurrency: usize,
-        progress: &watch::Sender<TransferProgress>,
+        progress: Option<&watch::Sender<TransferProgress>>,
     ) -> Result<()> {
         let mut pending = (1..=session.count())
             .filter(|n| !completed.contains_key(n))
@@ -458,7 +478,7 @@ impl Upload<'_> {
         path: &str,
         metadata: &Metadata,
         number: i32,
-        progress: &watch::Sender<TransferProgress>,
+        progress: Option<&watch::Sender<TransferProgress>>,
     ) -> Result<(i32, Buffer)> {
         let range = session.range(number);
         let length = range.end - range.start;
@@ -478,7 +498,9 @@ impl Upload<'_> {
         if buffer.len() as u64 != length {
             return Err(failure("source returned a short part"));
         }
-        progress.send_modify(|p| p.read_bytes += length);
+        if let Some(progress) = progress {
+            progress.send_modify(|p| p.read_bytes += length);
+        }
         Ok((number, buffer))
     }
 

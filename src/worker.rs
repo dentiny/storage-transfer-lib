@@ -3,13 +3,10 @@ use std::sync::Arc;
 use opendal::Operator;
 use tokio::sync::{Mutex, mpsc, watch};
 
-use crate::copy::{CopyOutcome, copy_prepared};
-use crate::dest_cache::DestinationDirCache;
+use crate::copy::{CopyContext, CopyOutcome, ObjectCopier, copy_prepared};
+use crate::existing::DestinationDirCache;
 use crate::report::Report;
 use crate::stats::Stats;
-
-#[cfg(feature = "s3-multipart-resume")]
-use crate::{HttpConcurrencyLimitLayer, S3MultipartResume};
 use crate::{ObjectTask, Result, TransferConfig, TransferProgress};
 
 #[derive(Clone)]
@@ -23,37 +20,24 @@ pub(crate) struct CopyWorker {
     pub report: Option<Report>,
     pub tolerate_errors: bool,
     pub dest_cache: Option<DestinationDirCache>,
-    #[cfg(feature = "s3-multipart-resume")]
-    pub multipart: Option<(S3MultipartResume, HttpConcurrencyLimitLayer)>,
+    pub copier: Option<Arc<dyn ObjectCopier>>,
 }
 
 impl CopyWorker {
     async fn copy(&self, task: &ObjectTask) -> Result<CopyOutcome> {
-        #[cfg(feature = "s3-multipart-resume")]
-        if let Some((resume, http)) = &self.multipart
-            && resume.covers(task)
+        let ctx = CopyContext {
+            source: &self.source,
+            destination: &self.destination,
+            config: &self.config,
+            progress: Some(&self.progress),
+            dest_cache: self.dest_cache.as_ref(),
+        };
+        if let Some(copier) = &self.copier
+            && copier.handles(task)
         {
-            return resume
-                .copy(
-                    &self.source,
-                    &self.destination,
-                    task,
-                    &self.config,
-                    http,
-                    &self.progress,
-                    self.dest_cache.as_ref(),
-                )
-                .await;
+            return copier.copy(&ctx, task).await;
         }
-        copy_prepared(
-            &self.source,
-            &self.destination,
-            task,
-            &self.config,
-            Some(&self.progress),
-            self.dest_cache.as_ref(),
-        )
-        .await
+        copy_prepared(&ctx, task).await
     }
 
     pub async fn run(self) -> Result<()> {

@@ -1,6 +1,8 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
+use opendal::Operator;
+use opendal::layers::{RetryLayer, TimeoutLayer};
 use tokio::sync::Semaphore;
 
 use crate::{Error, ExistingPolicy, Result};
@@ -231,5 +233,23 @@ impl Default for TransferConfig {
             read: ReadConfig::default(),
             existing_policy: ExistingPolicy::default(),
         }
+    }
+}
+
+impl TransferConfig {
+    pub(crate) fn apply_policies(&self, operator: Operator) -> Operator {
+        operator
+            .layer(
+                TimeoutLayer::new()
+                    .with_timeout(self.timeout.operation)
+                    .with_io_timeout(self.timeout.io),
+            )
+            .layer(
+                RetryLayer::new()
+                    .with_jitter()
+                    .with_max_times(self.retry.max_retries)
+                    .with_min_delay(self.retry.delay)
+                    .with_max_delay(self.retry.max_delay),
+            )
     }
 }

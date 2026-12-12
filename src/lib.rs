@@ -1,20 +1,18 @@
 mod common;
 mod config;
 mod copy;
-mod dest_cache;
 mod engine;
 mod error;
+mod existing;
 mod http_limit;
 mod lister;
 #[cfg(feature = "s3-multipart-resume")]
 mod multipart;
-mod operator;
 mod producer;
 mod report;
 mod stats;
 mod transport;
 mod validation;
-mod verify;
 mod worker;
 
 pub use common::{ObjectTask, TransferProgress};
@@ -22,10 +20,10 @@ pub use config::{ReadConfig, RetryConfig, TimeoutConfig, TransferConfig, Transfe
 pub use copy::copy_object;
 pub use engine::TransferEngine;
 pub use error::{Error, Result};
+pub use existing::{ExistingLookup, ExistingPolicy};
 pub use http_limit::HttpConcurrencyLimitLayer;
 #[cfg(feature = "s3-multipart-resume")]
 pub use multipart::S3MultipartResume;
 pub use producer::BucketProducer;
 pub use stats::TransferStats;
 pub use transport::{HttpTransportConfig, with_http_transport, with_reqwest_client};
-pub use verify::{ExistingLookup, ExistingPolicy};
