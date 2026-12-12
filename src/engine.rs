@@ -7,12 +7,13 @@ use tokio::task::JoinSet;
 
 #[cfg(feature = "s3-multipart-resume")]
 use crate::S3MultipartResume;
+use crate::dest_cache::DestinationDirCache;
 use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
-use crate::validation::{validate_config, validate_transfer};
-use crate::verify::ExistingPolicy;
+use crate::validation::{validate_config, validate_existing_policy, validate_transfer};
+use crate::verify::{ExistingLookup, ExistingPolicy};
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -119,28 +120,25 @@ impl TransferEngine {
     }
 
     /// Configure how existing destination objects are handled.
-    /// Defaults to [`ExistingPolicy::Skip`]. Writes remain create-only.
+    /// Defaults to [`ExistingPolicy::Skip`] with [`ExistingLookup::Stat`].
     ///
     /// # Errors
-    /// [`ExistingPolicy::Verify`] requires the destination to support stat.
+    /// Returns an error if the destination lacks capabilities required by `policy`.
     pub fn with_existing_policy(mut self, policy: ExistingPolicy) -> Result<Self> {
-        if policy == ExistingPolicy::Verify && !self.destination.info().capability().stat {
-            return Err(Error::Unsupported(
-                "checking existing objects requires destination stat".into(),
-            ));
-        }
+        validate_existing_policy(self.destination.info().capability(), policy)?;
         self.config.existing_policy = policy;
         Ok(self)
     }
 
     /// Verify existing destination object metadata instead of blindly skipping
     /// existing destination objects. Shorthand for
-    /// [`Self::with_existing_policy`] with [`ExistingPolicy::Verify`].
+    /// [`Self::with_existing_policy`] with
+    /// `ExistingPolicy::Verify(ExistingLookup::Stat)`.
     ///
     /// # Errors
-    /// The destination must support stat.
+    /// The destination must support stat and create-only writes.
     pub fn with_verify_existing(self) -> Result<Self> {
-        self.with_existing_policy(ExistingPolicy::Verify)
+        self.with_existing_policy(ExistingPolicy::Verify(ExistingLookup::Stat))
     }
 
     /// Enable restart-safe multipart for large objects on an S3 destination.
@@ -249,6 +247,8 @@ impl TransferEngine {
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
+        let dest_cache = (self.config.existing_policy.lookup() == Some(ExistingLookup::List))
+            .then(DestinationDirCache::default);
         let worker = CopyWorker {
             source,
             destination,
@@ -258,6 +258,7 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
+            dest_cache,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };

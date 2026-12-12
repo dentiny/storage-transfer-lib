@@ -62,6 +62,8 @@ struct State {
     failed_writes: usize,
     aborts: usize,
     list_requests: usize,
+    dest_list_requests: usize,
+    dest_head_requests: usize,
 }
 
 #[derive(Clone)]
@@ -95,6 +97,8 @@ impl TestBucket {
                 failed_writes: 0,
                 aborts: 0,
                 list_requests: 0,
+                dest_list_requests: 0,
+                dest_head_requests: 0,
             })),
             sizes: sizes.into(),
             fault,
@@ -256,6 +260,62 @@ impl TestBucket {
             (reads, writes, aborts)
         );
         assert_eq!(state.ongoing, 0);
+    }
+
+    pub fn assert_destination_lookup_requests(&self, lists: usize, heads: usize) {
+        let state = self.state.lock().unwrap();
+        assert_eq!(
+            (state.dest_list_requests, state.dest_head_requests),
+            (lists, heads)
+        );
+    }
+
+    fn list_destination(&self, query: &[(&str, &str)]) -> Response<Buffer> {
+        let mut state = self.state.lock().unwrap();
+        state.dest_list_requests += 1;
+        let param = |name| {
+            query
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(param("list-type"), Some("2"));
+        assert_eq!(param("delimiter"), Some("/"));
+        let prefix = param("prefix").unwrap_or("");
+        let expected_prefix = format!("{}objects/", self.destination_prefix);
+        if prefix != expected_prefix {
+            return Self::response(
+                StatusCode::OK,
+                "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            );
+        }
+        let existing: Vec<(usize, usize)> = state
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, obj)| obj.existing.map(|data| (index, data.len())))
+            .collect();
+        let start: usize = param("continuation-token").unwrap_or("0").parse().unwrap();
+        let limit: usize = param("max-keys").unwrap().parse().unwrap();
+        assert_gt!(limit, 0);
+        let end = (start + limit).min(existing.len());
+        let mut xml = format!(
+            "<ListBucketResult><IsTruncated>{}</IsTruncated>",
+            end < existing.len()
+        );
+        if end < existing.len() {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{end}</NextContinuationToken>"
+            ));
+        }
+        for &(index, len) in &existing[start..end] {
+            xml.push_str(&format!(
+                "<Contents><Key>{}objects/{index}</Key><Size>{len}</Size><ETag>{ETAG}</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>",
+                self.destination_prefix,
+            ));
+        }
+        xml.push_str("</ListBucketResult>");
+        Self::response(StatusCode::OK, xml)
     }
 
     fn list(&self, query: &[(&str, &str)]) -> Response<Buffer> {
@@ -462,6 +522,10 @@ impl TestBucket {
         request: &Request<Buffer>,
         object: &mut ObjectState,
     ) -> Option<Response<Buffer>> {
+        if !request.headers().contains_key("if-none-match") {
+            object.existing = None;
+            return None;
+        }
         assert_eq!(request.headers()["if-none-match"], "*");
         if matches!(self.fault, Fault::ConcurrentDestination) {
             object.existing = Some(b"original destination data");
@@ -519,6 +583,8 @@ impl HttpTransport for TestBucket {
         // Assert every data request stays inside its configured directory.
         let scoped_path = if request.uri().path() == "/source" {
             "/source".to_owned()
+        } else if request.uri().path() == "/destination" {
+            "/destination".to_owned()
         } else if let Some(relative) = request
             .uri()
             .path()
@@ -537,6 +603,7 @@ impl HttpTransport for TestBucket {
         let path: Vec<_> = scoped_path.split('/').collect();
         let response = match (request.method(), path.as_slice(), params.as_slice()) {
             (&Method::GET, ["", "source"], params) => self.list(params),
+            (&Method::GET, ["", "destination"], params) => self.list_destination(params),
             (&Method::HEAD, ["", "source", "objects", index], []) => {
                 let index: usize = index.parse().unwrap();
                 self.state.lock().unwrap().objects[index].source_heads += 1;
@@ -547,7 +614,10 @@ impl HttpTransport for TestBucket {
             }
             (&Method::HEAD, ["", "destination", "objects", index], []) => {
                 let index: usize = index.parse().unwrap();
-                if self.state.lock().unwrap().objects[index].existing.is_some() {
+                let mut state = self.state.lock().unwrap();
+                state.dest_head_requests += 1;
+                if state.objects[index].existing.is_some() {
+                    drop(state);
                     self.stat(index, &request)
                 } else {
                     Self::response(StatusCode::NOT_FOUND, "")

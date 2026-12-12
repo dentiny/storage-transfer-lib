@@ -21,8 +21,8 @@ use opendal::{
     services::{Fs, S3},
 };
 use storage_transfer_lib::{
-    ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig,
-    TransferEngine, TransferProgress,
+    ExistingLookup, ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume,
+    TransferConfig, TransferEngine, TransferProgress,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -66,10 +66,24 @@ async fn handle(
     state: Arc<Mutex<Bucket>>,
 ) -> Result<Response<String>, Infallible> {
     let (req, input) = req.into_parts();
-    assert_eq!(req.uri.path(), "/bucket/prefix/large");
-    let content = read_body(input).await;
     let query: BTreeMap<_, _> =
         form_urlencoded::parse(req.uri.query().unwrap_or_default().as_bytes()).collect();
+    if req.method == Method::GET && query.get("list-type").map(|v| v.as_ref()) == Some("2") {
+        assert_eq!(req.uri.path(), "/bucket");
+        let s = state.lock().unwrap();
+        let contents = match &s.committed {
+            Some(bytes) => format!(
+                "<Contents><Key>prefix/large</Key><Size>{}</Size><ETag>\"complete\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>",
+                bytes.len()
+            ),
+            None => String::new(),
+        };
+        return Ok(ok(format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+        )));
+    }
+    assert_eq!(req.uri.path(), "/bucket/prefix/large");
+    let content = read_body(input).await;
     let mut s = state.lock().unwrap();
     let current_id = format!("upload-{}", s.initiated);
     let resp = match (req.method, query.get("uploadId"), query.get("partNumber")) {
@@ -128,8 +142,10 @@ async fn handle(
         }
         (Method::POST, Some(id), None) => {
             assert_eq!(id.as_ref(), current_id);
-            assert_eq!(req.headers["if-none-match"], "*");
-            assert!(s.committed.is_none());
+            if let Some(if_none_match) = req.headers.get("if-none-match") {
+                assert_eq!(if_none_match, "*");
+                assert!(s.committed.is_none());
+            }
             let xml = String::from_utf8(content).unwrap();
             assert!(
                 xml.contains("<PartNumber>1</PartNumber>")
@@ -139,7 +155,9 @@ async fn handle(
             if s.lose_complete_response {
                 err(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
             } else {
-                ok("<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>")
+                ok(
+                    "<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>",
+                )
             }
         }
         (Method::DELETE, _, _) => panic!("failed uploads must remain resumable"),
@@ -188,7 +206,8 @@ impl Fixture {
     }
 
     async fn run(&self, upload_id: Option<&str>) -> TransferResult<TransferProgress> {
-        self.run_with(upload_id, ExistingPolicy::Skip).await
+        self.run_with(upload_id, ExistingPolicy::Skip(ExistingLookup::Stat))
+            .await
     }
 
     async fn run_with(
@@ -196,7 +215,8 @@ impl Fixture {
         upload_id: Option<&str>,
         policy: ExistingPolicy,
     ) -> TransferResult<TransferProgress> {
-        let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
+        let source =
+            Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
             S3::default()
                 .bucket("bucket")
@@ -213,7 +233,13 @@ impl Fixture {
             aws_sdk_s3::Config::builder()
                 .behavior_version(BehaviorVersion::latest())
                 .region(Region::new("us-ashburn-1"))
-                .credentials_provider(Credentials::new("test-key", "test-secret", None, None, "test"))
+                .credentials_provider(Credentials::new(
+                    "test-key",
+                    "test-secret",
+                    None,
+                    None,
+                    "test",
+                ))
                 .endpoint_url(&self.endpoint)
                 .force_path_style(true)
                 .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
@@ -281,7 +307,10 @@ async fn starts_new_upload_when_old_session_is_gone() {
         s.allow_second = true;
         s.expire_on_list = true;
     }
-    assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, SIZE as u64);
+    assert_eq!(
+        fixture.run(Some("upload-1")).await.unwrap().read_bytes,
+        SIZE as u64
+    );
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.initiated, 2);
     assert_eq!(s.writes, [1, 2, 1, 2]);
@@ -306,20 +335,52 @@ async fn recognizes_completion_when_response_is_lost() {
 
 #[tokio::test]
 async fn default_skips_existing_multipart_destination_even_when_size_differs() {
+    let expected = vec![9; SIZE];
     let fixture = Fixture::new(
         Bucket {
             committed: Some(vec![1; 128]),
+            allow_second: true,
             ..Bucket::default()
         },
-        &vec![9; SIZE],
+        &expected,
     )
     .await;
     // Default behavior skips without failing or reading source.
     let progress = fixture.run(None).await.unwrap();
     assert_eq!(progress.copied_objects, 0);
     assert_eq!(progress.read_bytes, 0);
-    assert_eq!(fixture.bucket.lock().unwrap().committed.as_deref(), Some(&[1u8; 128][..]));
+    assert_eq!(
+        fixture.bucket.lock().unwrap().committed.as_deref(),
+        Some(&[1u8; 128][..])
+    );
 
-    // Opt-in ExistingPolicy::Verify fails when destination size differs from source.
-    assert!(fixture.run_with(None, ExistingPolicy::Verify).await.is_err());
+    // Skip(List) also skips existing multipart destinations via ListObjectsV2.
+    let progress = fixture
+        .run_with(None, ExistingPolicy::Skip(ExistingLookup::List))
+        .await
+        .unwrap();
+    assert_eq!(progress.copied_objects, 0);
+    assert_eq!(progress.read_bytes, 0);
+
+    // Opt-in ExistingPolicy::Verify fails when destination size differs from source (both Stat and List).
+    for lookup in [ExistingLookup::Stat, ExistingLookup::List] {
+        assert!(
+            fixture
+                .run_with(None, ExistingPolicy::Verify(lookup))
+                .await
+                .is_err()
+        );
+    }
+
+    // Opt-in ExistingPolicy::Overwrite overwrites the existing multipart destination directly.
+    let progress = fixture
+        .run_with(None, ExistingPolicy::Overwrite)
+        .await
+        .unwrap();
+    assert_eq!(progress.copied_objects, 1);
+    assert_eq!(progress.read_bytes, SIZE as u64);
+    assert_eq!(
+        fixture.bucket.lock().unwrap().committed.as_deref(),
+        Some(expected.as_slice())
+    );
 }

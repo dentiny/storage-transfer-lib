@@ -13,7 +13,8 @@ use tokio::sync::watch;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
     copy::CopyOutcome,
-    verify::{ExistingPolicy, ensure_file, existing_metadata, verify_metadata},
+    dest_cache::DestinationDirCache,
+    verify::{ExistingPolicy, ensure_file, lookup_existing, verify_metadata},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -90,6 +91,7 @@ impl S3MultipartResume {
         task.metadata.content_length() > MIN_PART_SIZE
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn copy(
         &self,
         source: &Operator,
@@ -98,20 +100,26 @@ impl S3MultipartResume {
         config: &TransferConfig,
         http: &HttpConcurrencyLimitLayer,
         progress: &watch::Sender<TransferProgress>,
+        dest_cache: Option<&DestinationDirCache>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
         let size = task.metadata.content_length();
         let (metadata, existing) = match config.existing_policy {
-            ExistingPolicy::Skip => match existing_metadata(destination, &task.path).await? {
-                Some(target) => {
-                    ensure_file(&task.path, &target)?;
-                    return Ok(CopyOutcome::SkippedExisting);
+            ExistingPolicy::Overwrite => {
+                (source.stat(&task.path).await.map_err(Error::from)?, None)
+            }
+            ExistingPolicy::Skip(lookup) => {
+                match lookup_existing(destination, &task.path, lookup, dest_cache).await? {
+                    Some(target) => {
+                        ensure_file(&task.path, &target)?;
+                        return Ok(CopyOutcome::SkippedExisting);
+                    }
+                    None => (source.stat(&task.path).await.map_err(Error::from)?, None),
                 }
-                None => (source.stat(&task.path).await.map_err(Error::from)?, None),
-            },
-            ExistingPolicy::Verify => tokio::try_join!(
+            }
+            ExistingPolicy::Verify(lookup) => tokio::try_join!(
                 async { source.stat(&task.path).await.map_err(Error::from) },
-                existing_metadata(destination, &task.path),
+                lookup_existing(destination, &task.path, lookup, dest_cache),
             )?,
         };
         if !metadata.is_file() || metadata.content_length() != size {
@@ -180,7 +188,9 @@ impl S3MultipartResume {
                 progress,
             )
             .await?;
-        upload.complete(&session, completed).await?;
+        upload
+            .complete(&session, completed, config.existing_policy.is_create_only())
+            .await?;
         Ok(CopyOutcome::Copied)
     }
 }
@@ -501,23 +511,32 @@ impl Upload<'_> {
         Ok((number, etag.into()))
     }
 
-    async fn complete(&self, session: &Session, parts: BTreeMap<i32, String>) -> Result<()> {
+    async fn complete(
+        &self,
+        session: &Session,
+        parts: BTreeMap<i32, String>,
+        create_only: bool,
+    ) -> Result<()> {
         let parts = parts
             .into_iter()
             .map(|(n, e)| CompletedPart::builder().part_number(n).e_tag(e).build())
             .collect();
         let _permit = self.http.acquire().await;
-        self.client
+        let mut request = self
+            .client
             .complete_multipart_upload()
             .bucket(self.bucket)
             .key(self.key)
             .upload_id(&session.upload_id)
-            .if_none_match("*")
             .multipart_upload(
                 CompletedMultipartUpload::builder()
                     .set_parts(Some(parts))
                     .build(),
-            )
+            );
+        if create_only {
+            request = request.if_none_match("*");
+        }
+        request
             .send()
             .await
             .map_err(|e| s3_error("complete multipart upload", e))?;

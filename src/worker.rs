@@ -4,6 +4,7 @@ use opendal::Operator;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::copy::{CopyOutcome, copy_prepared};
+use crate::dest_cache::DestinationDirCache;
 use crate::report::Report;
 use crate::stats::Stats;
 
@@ -21,6 +22,7 @@ pub(crate) struct CopyWorker {
     pub stats: Stats,
     pub report: Option<Report>,
     pub tolerate_errors: bool,
+    pub dest_cache: Option<DestinationDirCache>,
     #[cfg(feature = "s3-multipart-resume")]
     pub multipart: Option<(S3MultipartResume, HttpConcurrencyLimitLayer)>,
 }
@@ -39,6 +41,7 @@ impl CopyWorker {
                     &self.config,
                     http,
                     &self.progress,
+                    self.dest_cache.as_ref(),
                 )
                 .await;
         }
@@ -48,6 +51,7 @@ impl CopyWorker {
             task,
             &self.config,
             Some(&self.progress),
+            self.dest_cache.as_ref(),
         )
         .await
     }
