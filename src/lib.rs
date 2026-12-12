@@ -1,4 +1,3 @@
-mod common;
 mod config;
 mod copy;
 mod engine;
@@ -15,7 +14,6 @@ mod transport;
 mod validation;
 mod worker;
 
-pub use common::{ObjectTask, TransferProgress};
 pub use config::{
     ListingConfig, ListingMode, ReadConfig, RetryConfig, TimeoutConfig, TransferConfig,
     TransferLimits,
@@ -28,5 +26,6 @@ pub use http_limit::HttpConcurrencyLimitLayer;
 #[cfg(feature = "s3-multipart-resume")]
 pub use multipart::S3MultipartResume;
 pub use producer::BucketProducer;
-pub use stats::TransferStats;
+pub use report::{ObjectStatus, TransferObserver};
+pub use stats::{ObjectTask, TransferProgress, TransferStats};
 pub use transport::{HttpTransportConfig, with_http_transport, with_reqwest_client};

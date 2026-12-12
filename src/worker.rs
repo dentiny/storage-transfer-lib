@@ -5,7 +5,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::copy::{CopyContext, CopyOutcome, ObjectCopier, copy_prepared};
 use crate::existing::DestinationDirCache;
-use crate::report::Report;
+use crate::report::{ObjectStatus, TransferObserver};
 use crate::stats::Stats;
 use crate::{ObjectTask, Result, TransferConfig, TransferProgress};
 
@@ -17,7 +17,7 @@ pub(crate) struct CopyWorker {
     pub config: TransferConfig,
     pub progress: watch::Sender<TransferProgress>,
     pub stats: Stats,
-    pub report: Option<Report>,
+    pub observer: Option<Arc<dyn TransferObserver>>,
     pub tolerate_errors: bool,
     pub dest_cache: Option<DestinationDirCache>,
     pub copier: Option<Arc<dyn ObjectCopier>>,
@@ -55,10 +55,15 @@ impl CopyWorker {
                     progress.copied_bytes += task.metadata.content_length();
                 });
             }
-            let reported = match &self.report {
-                Some(report) => {
-                    report
-                        .object(&task, &result, &self.source, &self.destination)
+            let reported = match &self.observer {
+                Some(observer) => {
+                    let status = match &result {
+                        Ok(CopyOutcome::Copied) => ObjectStatus::Copied,
+                        Ok(CopyOutcome::SkippedExisting) => ObjectStatus::SkippedExisting,
+                        Err(_) => ObjectStatus::Failed,
+                    };
+                    observer
+                        .on_object(&task, status, result.as_ref().err())
                         .await
                 }
                 None => Ok(()),

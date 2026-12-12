@@ -6,7 +6,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::lister::{DirectoryLister, OpenDalLister};
-use crate::report::Report;
+use crate::report::TransferObserver;
 use crate::stats::Stats;
 use crate::validation::{validate_child, validate_descendant};
 use crate::{Error, ListingMode, ObjectTask, Result, TransferLimits, TransferProgress};
@@ -19,7 +19,7 @@ pub struct BucketProducer {
     progress: Option<watch::Sender<TransferProgress>>,
     stats: Option<Stats>,
     tolerate_errors: bool,
-    report: Option<Report>,
+    observer: Option<Arc<dyn TransferObserver>>,
 }
 
 #[derive(Default)]
@@ -55,7 +55,7 @@ impl BucketProducer {
                 progress: None,
                 stats: None,
                 tolerate_errors: false,
-                report: None,
+                observer: None,
             },
             receiver,
         )
@@ -71,9 +71,13 @@ impl BucketProducer {
         self
     }
 
-    pub(crate) fn with_error_tolerance(mut self, enabled: bool, report: Option<Report>) -> Self {
+    pub(crate) fn with_error_tolerance(
+        mut self,
+        enabled: bool,
+        observer: Option<Arc<dyn TransferObserver>>,
+    ) -> Self {
         self.tolerate_errors = enabled;
-        self.report = report;
+        self.observer = observer;
         self
     }
 
@@ -140,8 +144,8 @@ impl BucketProducer {
             let metadata = match metadata {
                 Ok(metadata) => metadata,
                 Err(error) if self.tolerate_errors && error.is_tolerable() => {
-                    if let Some(report) = &self.report {
-                        report.entry_error(&path, &error).await?;
+                    if let Some(observer) = &self.observer {
+                        observer.on_entry_error(&path, &error).await?;
                     }
                     continue;
                 }
@@ -192,8 +196,8 @@ impl BucketProducer {
                 EntryMode::Unknown => {
                     let error = Error::UnsupportedEntry(path.clone());
                     if self.tolerate_errors && error.is_tolerable() {
-                        if let Some(report) = &self.report {
-                            report.entry_error(&path, &error).await?;
+                        if let Some(observer) = &self.observer {
+                            observer.on_entry_error(&path, &error).await?;
                         }
                         continue;
                     }
