@@ -154,10 +154,7 @@ impl TransferEngine {
                 &self.config,
                 self.config.listing.skip_links,
             )),
-            None => Box::new(OpenDalLister::new(
-                source.clone(),
-                self.config.listing.flat_s3,
-            )),
+            None => Box::new(OpenDalLister::new(source.clone(), self.config.listing.mode)),
         };
         let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer

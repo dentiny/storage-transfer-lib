@@ -17,7 +17,8 @@ mod worker;
 
 pub use common::{ObjectTask, TransferProgress};
 pub use config::{
-    ListingConfig, ReadConfig, RetryConfig, TimeoutConfig, TransferConfig, TransferLimits,
+    ListingConfig, ListingMode, ReadConfig, RetryConfig, TimeoutConfig, TransferConfig,
+    TransferLimits,
 };
 pub use copy::copy_object;
 pub use engine::TransferEngine;

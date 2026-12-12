@@ -1,7 +1,7 @@
 use ::opendal::{Metadata, Operator};
 use futures_util::{Stream, StreamExt, TryStreamExt, future::BoxFuture};
 
-use crate::{Error, Result};
+use crate::{Error, ListingMode, Result};
 
 use super::{DirectoryEntries, DirectoryLister};
 
@@ -11,8 +11,8 @@ pub(crate) struct OpenDalLister {
 }
 
 impl OpenDalLister {
-    pub(crate) fn new(source: Operator, flat_s3: bool) -> Self {
-        let recursive = flat_s3 && source.info().scheme() == "s3";
+    pub(crate) fn new(source: Operator, mode: ListingMode) -> Self {
+        let recursive = mode == ListingMode::FlatS3 && source.info().scheme() == "s3";
         Self { source, recursive }
     }
 }

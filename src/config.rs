@@ -199,12 +199,24 @@ impl Default for ReadConfig {
     }
 }
 
+/// How source directories/prefixes are traversed during listing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ListingMode {
+    /// Traverse directories/prefixes hierarchically (with `/` delimiter on S3)
+    /// across concurrent listing workers.
+    #[default]
+    Hierarchical,
+    /// List an S3 source without a delimiter using a single pagination chain.
+    /// Reduces LIST requests for many small prefixes; falls back to
+    /// hierarchical listing for non-S3 sources.
+    FlatS3,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ListingConfig {
-    /// List an S3 source without a delimiter. This can reduce LIST requests
-    /// for many small prefixes and uses one pagination chain for the source
-    /// (`false` by default).
-    pub flat_s3: bool,
+    /// Traversal mode for listing the source backend
+    /// ([`ListingMode::Hierarchical`] by default).
+    pub mode: ListingMode,
     /// Skip symbolic links and hard-linked files (`nlink > 1` on Unix) when
     /// listing a local filesystem (`fs`) source (`true` by default).
     ///
@@ -216,7 +228,7 @@ pub struct ListingConfig {
 impl Default for ListingConfig {
     fn default() -> Self {
         Self {
-            flat_s3: false,
+            mode: ListingMode::default(),
             skip_links: true,
         }
     }
