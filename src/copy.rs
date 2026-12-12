@@ -4,9 +4,12 @@ use opendal::{Buffer, Capability, ErrorKind, Metadata, Operator, Writer};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::dest_cache::DestinationDirCache;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy, validate_source_size};
-use crate::verify::{ExistingPolicy, ensure_file, existing_metadata, verify_existing, verify_metadata};
+use crate::verify::{
+    ExistingPolicy, ensure_file, existing_metadata, verify_existing, verify_metadata,
+};
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
 };
@@ -33,6 +36,7 @@ pub async fn copy_object(
         task,
         config,
         None,
+        None,
     )
     .await
     .map(|_| ())
@@ -44,10 +48,18 @@ pub(crate) async fn copy_prepared(
     task: &ObjectTask,
     config: &TransferConfig,
     progress: Option<&watch::Sender<TransferProgress>>,
+    dest_cache: Option<&DestinationDirCache>,
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    if destination.info().capability().stat
+    if config.existing_policy == ExistingPolicy::Skip
+        && let Some(cache) = dest_cache
+        && let Some(exists) = cache.check_existing(destination, &task.path).await?
+    {
+        if exists {
+            return Ok(CopyOutcome::SkippedExisting);
+        }
+    } else if destination.info().capability().stat
         && let Some(target) = existing_metadata(destination, &task.path).await?
     {
         match config.existing_policy {

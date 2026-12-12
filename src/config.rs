@@ -219,6 +219,11 @@ pub struct TransferConfig {
     pub retry: RetryConfig,
     pub read: ReadConfig,
     pub existing_policy: ExistingPolicy,
+    /// Batch-list destination directory prefixes (`ListObjectsV2`, up to 1,000
+    /// keys per page) into a bounded local `HashSet` when `existing_policy` is
+    /// [`ExistingPolicy::Skip`] and the destination supports listing, replacing
+    /// per-object `HEAD` (`stat`) checks. Disabled by default.
+    pub batch_list_existing: bool,
 }
 
 impl Default for TransferConfig {
@@ -230,6 +235,7 @@ impl Default for TransferConfig {
             retry: RetryConfig::default(),
             read: ReadConfig::default(),
             existing_policy: ExistingPolicy::default(),
+            batch_list_existing: false,
         }
     }
 }

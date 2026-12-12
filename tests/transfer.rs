@@ -339,6 +339,39 @@ async fn default_skips_existing_without_source_stat_or_metadata_verification() {
 }
 
 #[tokio::test]
+async fn batch_list_existing_replaces_per_object_destination_head() {
+    let sizes = vec![17; 50];
+
+    // Default (batch_list_existing = false) uses per-object destination HEADs.
+    let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
+    let mut engine = bucket.engine(TransferLimits::new(8, 8).unwrap());
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 0);
+    bucket.assert_destination_lookup_requests(0, 50);
+
+    // Opt-in existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
+    let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
+    let mut engine = bucket
+        .engine(TransferLimits::new(8, 8).unwrap())
+        .with_batch_list_existing(true);
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.listed_objects, 50);
+    assert_eq!(summary.copied_objects, 0);
+    bucket.assert_destination_unchanged();
+    bucket.assert_destination_lookup_requests(1, 0);
+
+    // Opt-in new objects: 1 destination ListObjectsV2, 0 destination HEADs.
+    let bucket = TestBucket::new(&sizes, Fault::None);
+    let mut engine = bucket
+        .engine(TransferLimits::new(8, 8).unwrap())
+        .with_batch_list_existing(true);
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 50);
+    bucket.assert_completed(8);
+    bucket.assert_destination_lookup_requests(1, 0);
+}
+
+#[tokio::test]
 async fn transfers_bucket_with_shared_http_limit() {
     let sizes = [0, 17, 2048, BUFFER_SIZE + 13].repeat(2);
     for sizes in [&[][..], sizes.as_slice()] {

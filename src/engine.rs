@@ -7,6 +7,7 @@ use tokio::task::JoinSet;
 
 #[cfg(feature = "s3-multipart-resume")]
 use crate::S3MultipartResume;
+use crate::dest_cache::DestinationDirCache;
 use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
 use crate::operator::with_policies;
 use crate::report::Report;
@@ -143,6 +144,14 @@ impl TransferEngine {
         self.with_existing_policy(ExistingPolicy::Verify)
     }
 
+    /// Enable or disable batched per-directory destination `ListObjectsV2`
+    /// caching when [`ExistingPolicy::Skip`] is active. Disabled by default
+    /// (falls back to per-object destination `stat`).
+    pub fn with_batch_list_existing(mut self, enabled: bool) -> Self {
+        self.config.batch_list_existing = enabled;
+        self
+    }
+
     /// Enable restart-safe multipart for large objects on an S3 destination.
     ///
     /// The supplied S3 client controls retries and timeouts for multipart
@@ -249,6 +258,10 @@ impl TransferEngine {
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
+        let dest_cache = (self.config.batch_list_existing
+            && self.config.existing_policy == ExistingPolicy::Skip
+            && destination.info().capability().list)
+            .then(DestinationDirCache::default);
         let worker = CopyWorker {
             source,
             destination,
@@ -258,6 +271,7 @@ impl TransferEngine {
             stats: stats.clone(),
             report,
             tolerate_errors: self.tolerate_errors,
+            dest_cache,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: self.multipart.clone().map(|resume| (resume, layer)),
         };

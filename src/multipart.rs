@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
     copy::CopyOutcome,
+    dest_cache::DestinationDirCache,
     verify::{ExistingPolicy, ensure_file, existing_metadata, verify_metadata},
 };
 
@@ -90,6 +91,7 @@ impl S3MultipartResume {
         task.metadata.content_length() > MIN_PART_SIZE
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn copy(
         &self,
         source: &Operator,
@@ -98,17 +100,29 @@ impl S3MultipartResume {
         config: &TransferConfig,
         http: &HttpConcurrencyLimitLayer,
         progress: &watch::Sender<TransferProgress>,
+        dest_cache: Option<&DestinationDirCache>,
     ) -> Result<CopyOutcome> {
         crate::validation::validate_copy(source, destination, task, config)?;
         let size = task.metadata.content_length();
         let (metadata, existing) = match config.existing_policy {
-            ExistingPolicy::Skip => match existing_metadata(destination, &task.path).await? {
-                Some(target) => {
-                    ensure_file(&task.path, &target)?;
-                    return Ok(CopyOutcome::SkippedExisting);
+            ExistingPolicy::Skip => {
+                if let Some(cache) = dest_cache
+                    && let Some(exists) = cache.check_existing(destination, &task.path).await?
+                {
+                    if exists {
+                        return Ok(CopyOutcome::SkippedExisting);
+                    }
+                    (source.stat(&task.path).await.map_err(Error::from)?, None)
+                } else {
+                    match existing_metadata(destination, &task.path).await? {
+                        Some(target) => {
+                            ensure_file(&task.path, &target)?;
+                            return Ok(CopyOutcome::SkippedExisting);
+                        }
+                        None => (source.stat(&task.path).await.map_err(Error::from)?, None),
+                    }
                 }
-                None => (source.stat(&task.path).await.map_err(Error::from)?, None),
-            },
+            }
             ExistingPolicy::Verify => tokio::try_join!(
                 async { source.stat(&task.path).await.map_err(Error::from) },
                 existing_metadata(destination, &task.path),

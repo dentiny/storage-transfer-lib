@@ -1,6 +1,7 @@
 mod common;
 mod config;
 mod copy;
+mod dest_cache;
 mod engine;
 mod error;
 mod http_limit;

@@ -73,6 +73,18 @@ async fn handle(
     let mut s = state.lock().unwrap();
     let current_id = format!("upload-{}", s.initiated);
     let resp = match (req.method, query.get("uploadId"), query.get("partNumber")) {
+        (Method::GET, None, None) if query.get("list-type").map(|v| v.as_ref()) == Some("2") => {
+            let contents = match &s.committed {
+                Some(bytes) => format!(
+                    "<Contents><Key>prefix/file.bin</Key><Size>{}</Size><ETag>\"complete\"</ETag></Contents>",
+                    bytes.len()
+                ),
+                None => String::new(),
+            };
+            ok(format!(
+                "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+            ))
+        }
         (Method::HEAD, _, _) => match &s.committed {
             Some(bytes) => Response::builder()
                 .header("content-length", bytes.len())
@@ -139,7 +151,9 @@ async fn handle(
             if s.lose_complete_response {
                 err(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
             } else {
-                ok("<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>")
+                ok(
+                    "<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>",
+                )
             }
         }
         (Method::DELETE, _, _) => panic!("failed uploads must remain resumable"),
@@ -196,7 +210,8 @@ impl Fixture {
         upload_id: Option<&str>,
         policy: ExistingPolicy,
     ) -> TransferResult<TransferProgress> {
-        let source = Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
+        let source =
+            Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
             S3::default()
                 .bucket("bucket")
@@ -213,7 +228,13 @@ impl Fixture {
             aws_sdk_s3::Config::builder()
                 .behavior_version(BehaviorVersion::latest())
                 .region(Region::new("us-ashburn-1"))
-                .credentials_provider(Credentials::new("test-key", "test-secret", None, None, "test"))
+                .credentials_provider(Credentials::new(
+                    "test-key",
+                    "test-secret",
+                    None,
+                    None,
+                    "test",
+                ))
                 .endpoint_url(&self.endpoint)
                 .force_path_style(true)
                 .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
@@ -281,7 +302,10 @@ async fn starts_new_upload_when_old_session_is_gone() {
         s.allow_second = true;
         s.expire_on_list = true;
     }
-    assert_eq!(fixture.run(Some("upload-1")).await.unwrap().read_bytes, SIZE as u64);
+    assert_eq!(
+        fixture.run(Some("upload-1")).await.unwrap().read_bytes,
+        SIZE as u64
+    );
     let s = fixture.bucket.lock().unwrap();
     assert_eq!(s.initiated, 2);
     assert_eq!(s.writes, [1, 2, 1, 2]);
@@ -318,8 +342,16 @@ async fn default_skips_existing_multipart_destination_even_when_size_differs() {
     let progress = fixture.run(None).await.unwrap();
     assert_eq!(progress.copied_objects, 0);
     assert_eq!(progress.read_bytes, 0);
-    assert_eq!(fixture.bucket.lock().unwrap().committed.as_deref(), Some(&[1u8; 128][..]));
+    assert_eq!(
+        fixture.bucket.lock().unwrap().committed.as_deref(),
+        Some(&[1u8; 128][..])
+    );
 
     // Opt-in ExistingPolicy::Verify fails when destination size differs from source.
-    assert!(fixture.run_with(None, ExistingPolicy::Verify).await.is_err());
+    assert!(
+        fixture
+            .run_with(None, ExistingPolicy::Verify)
+            .await
+            .is_err()
+    );
 }
