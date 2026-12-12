@@ -692,3 +692,57 @@ async fn high_copy_concurrency_and_write_headroom_respect_shared_http_limit() {
     assert_eq!(summary.copied_bytes, 80 * 17);
     bucket.assert_completed(64);
 }
+
+#[tokio::test]
+async fn custom_transfer_observer_receives_object_and_finish_events() {
+    use std::sync::{Arc, Mutex};
+    use storage_transfer_lib::{ObjectStatus, TransferObserver};
+
+    #[derive(Clone, Default)]
+    struct RecordingObserver {
+        events: Arc<Mutex<Vec<(String, ObjectStatus)>>>,
+        finished: Arc<Mutex<Option<TransferProgress>>>,
+    }
+
+    impl TransferObserver for RecordingObserver {
+        fn on_object<'a>(
+            &'a self,
+            task: &'a ObjectTask,
+            status: ObjectStatus,
+            _error: Option<&'a Error>,
+        ) -> futures_util::future::BoxFuture<'a, storage_transfer_lib::Result<()>> {
+            self.events
+                .lock()
+                .unwrap()
+                .push((task.path.clone(), status));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn on_finished<'a>(
+            &'a self,
+            progress: TransferProgress,
+            _error: Option<&'a Error>,
+        ) -> futures_util::future::BoxFuture<'a, storage_transfer_lib::Result<()>> {
+            *self.finished.lock().unwrap() = Some(progress);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let bucket = TestBucket::new(&[17, 18], Fault::Copy);
+    let observer = RecordingObserver::default();
+    let mut engine = bucket
+        .engine_with_config(TransferConfig {
+            limits: limits(1, 1),
+            tolerate_errors: true,
+            ..TransferConfig::default()
+        })
+        .with_observer(observer.clone());
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 1);
+
+    let events = observer.events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.contains(&("objects/0".to_owned(), ObjectStatus::Failed)));
+    assert!(events.contains(&("objects/1".to_owned(), ObjectStatus::Copied)));
+    assert_eq!(*observer.finished.lock().unwrap(), Some(summary));
+}

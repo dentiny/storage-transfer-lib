@@ -10,7 +10,7 @@ use crate::S3MultipartResume;
 use crate::copy::ObjectCopier;
 use crate::existing::{DestinationDirCache, ExistingLookup};
 use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
-use crate::report::Report;
+use crate::report::{Report, TransferObserver};
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
@@ -27,6 +27,7 @@ pub struct TransferEngine {
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
     report_path: Option<PathBuf>,
+    observer: Option<Arc<dyn TransferObserver>>,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
@@ -57,14 +58,25 @@ impl TransferEngine {
             progress,
             stats,
             report_path: None,
+            observer: None,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
     }
 
     /// Write a per-object JSONL audit report to `path` during transfer runs.
+    /// Replaces any previously configured observer.
     pub fn with_report(mut self, path: impl Into<PathBuf>) -> Self {
         self.report_path = Some(path.into());
+        self.observer = None;
+        self
+    }
+
+    /// Attach a custom [`TransferObserver`] to receive per-object, entry-error,
+    /// and run-completion events. Replaces any previously configured report.
+    pub fn with_observer(mut self, observer: impl TransferObserver + 'static) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self.report_path = None;
         self
     }
 
@@ -102,14 +114,16 @@ impl TransferEngine {
     }
 
     async fn execute(&mut self, manifest: Option<ManifestLister>) -> Result<TransferProgress> {
-        let report = match &self.report_path {
-            Some(path) => Some(Report::create(path).await?),
-            None => None,
+        let observer: Option<Arc<dyn TransferObserver>> = match &self.report_path {
+            Some(path) => Some(Arc::new(
+                Report::create(path, &self.source, &self.destination).await?,
+            )),
+            None => self.observer.clone(),
         };
-        let result = self.run_inner(report.clone(), manifest).await;
+        let result = self.run_inner(observer.clone(), manifest).await;
         let progress = *self.progress.borrow();
-        let reported = match &report {
-            Some(report) => report.finished(progress, &result).await,
+        let reported = match &observer {
+            Some(observer) => observer.on_finished(progress, result.as_ref().err()).await,
             None => Ok(()),
         };
         let progress = result?;
@@ -119,7 +133,7 @@ impl TransferEngine {
 
     async fn run_inner(
         &mut self,
-        report: Option<Report>,
+        observer: Option<Arc<dyn TransferObserver>>,
         manifest: Option<ManifestLister>,
     ) -> Result<TransferProgress> {
         self.progress.send_replace(TransferProgress::default());
@@ -160,7 +174,7 @@ impl TransferEngine {
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone())
-            .with_error_tolerance(self.config.tolerate_errors, report.clone());
+            .with_error_tolerance(self.config.tolerate_errors, observer.clone());
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
@@ -180,7 +194,7 @@ impl TransferEngine {
             config: self.config,
             progress: self.progress.clone(),
             stats: stats.clone(),
-            report,
+            observer,
             tolerate_errors: self.config.tolerate_errors,
             dest_cache,
             copier,
