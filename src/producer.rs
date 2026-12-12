@@ -30,7 +30,15 @@ struct PendingDirectories {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
-        Self::with_lister(Box::new(OpenDalLister::new(source, limits)), limits)
+        Self::with_lister(Box::new(OpenDalLister::new(source, false)), limits)
+    }
+
+    /// List an S3 source without a delimiter using a single pagination chain.
+    pub fn new_flat_s3(
+        source: Operator,
+        limits: TransferLimits,
+    ) -> (Self, mpsc::Receiver<ObjectTask>) {
+        Self::with_lister(Box::new(OpenDalLister::new(source, true)), limits)
     }
 
     pub(crate) fn with_lister(

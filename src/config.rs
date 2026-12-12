@@ -28,7 +28,6 @@ pub struct TransferLimits {
     copy_concurrency: Option<NonZeroUsize>,
     write_concurrency: NonZeroUsize,
     max_parts: NonZeroU64,
-    flat_s3_listing: bool,
 }
 
 impl TransferLimits {
@@ -43,7 +42,6 @@ impl TransferLimits {
             copy_concurrency: None,
             write_concurrency: NonZeroUsize::MIN,
             max_parts: DEFAULT_MAX_PARTS,
-            flat_s3_listing: false,
         })
     }
 
@@ -116,17 +114,6 @@ impl TransferLimits {
     /// Maximum number of write parts per object.
     pub fn max_parts(self) -> NonZeroU64 {
         self.max_parts
-    }
-
-    /// List an S3 source without a delimiter. This can reduce LIST requests
-    /// for many small prefixes and uses one pagination chain for the source.
-    pub fn with_flat_s3_listing(mut self) -> Self {
-        self.flat_s3_listing = true;
-        self
-    }
-
-    pub(crate) fn flat_s3_listing(self) -> bool {
-        self.flat_s3_listing
     }
 
     pub fn max_queued_objects(self) -> usize {
@@ -213,6 +200,29 @@ impl Default for ReadConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListingConfig {
+    /// List an S3 source without a delimiter. This can reduce LIST requests
+    /// for many small prefixes and uses one pagination chain for the source
+    /// (`false` by default).
+    pub flat_s3: bool,
+    /// Skip symbolic links and hard-linked files (`nlink > 1` on Unix) when
+    /// listing a local filesystem (`fs`) source (`true` by default).
+    ///
+    /// When disabled, symbolic links within the source root are followed and
+    /// hard-linked files are copied.
+    pub skip_links: bool,
+}
+
+impl Default for ListingConfig {
+    fn default() -> Self {
+        Self {
+            flat_s3: false,
+            skip_links: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferConfig {
     pub limits: TransferLimits,
     /// Read chunk size and minimum write part size in bytes (8 MiB by default).
@@ -220,7 +230,12 @@ pub struct TransferConfig {
     pub timeout: TimeoutConfig,
     pub retry: RetryConfig,
     pub read: ReadConfig,
+    pub listing: ListingConfig,
     pub existing_policy: ExistingPolicy,
+    /// Continue after `PermissionDenied` or `NotFound` for individual link
+    /// resolutions or object copies (`false` by default). Skipped entries are
+    /// recorded when reporting is enabled.
+    pub tolerate_errors: bool,
 }
 
 impl Default for TransferConfig {
@@ -231,7 +246,9 @@ impl Default for TransferConfig {
             timeout: TimeoutConfig::default(),
             retry: RetryConfig::default(),
             read: ReadConfig::default(),
+            listing: ListingConfig::default(),
             existing_policy: ExistingPolicy::default(),
+            tolerate_errors: false,
         }
     }
 }

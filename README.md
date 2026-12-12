@@ -81,8 +81,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
         ..TransferConfig::default()
     };
-    let mut engine = TransferEngine::new(source, destination, config)?;
-    let summary = engine.run_with_report(Path::new("transfer.jsonl")).await?;
+    let mut engine = TransferEngine::new(source, destination, config)?
+        .with_report(Path::new("transfer.jsonl"));
+    let summary = engine.run().await?;
     println!("Copied {} objects ({} bytes)", summary.copied_objects, summary.copied_bytes);
     Ok(())
 }
@@ -103,18 +104,16 @@ source metadata or comparing size, ETag, or modification time. Writes remain
 create-only and skipped objects are reported as `skipped_existing` and excluded
 from copied-object and copied-byte totals.
 
-Use `engine.with_existing_policy(...)` (or `TransferConfig::existing_policy`) to
-choose how existing destination objects are handled and how destination metadata
-is fetched:
+Use `TransferConfig::existing_policy` to choose how existing destination objects
+are handled and how destination metadata is fetched:
 
 - `ExistingPolicy::Overwrite`: skip destination existence checks and overwrite
   any existing object directly.
 - `ExistingPolicy::Skip(ExistingLookup::Stat)` / `Skip(ExistingLookup::List)`:
   skip existing destination objects without verifying metadata (using per-object
   `stat` or batched per-directory `ListObjectsV2` caching).
-- `ExistingPolicy::Verify(ExistingLookup::Stat)` / `Verify(ExistingLookup::List)`
-  (or the shorthand `engine.with_verify_existing()?`): verify existing
-  destination metadata against the source before skipping. If either side has no
+- `ExistingPolicy::Verify(ExistingLookup::Stat)` / `Verify(ExistingLookup::List)`:
+  verify existing destination metadata against the source before skipping. If either side has no
   ETag, the existing destination object is skipped. Otherwise the ETags must
   match, and when both modification times are available the destination must be
   at least as recent as the source. Creation timestamps are compared when both
@@ -141,7 +140,6 @@ let resume = S3MultipartResume::new(s3_client)
 // .with_upload("large.bin", "previous-upload-id", part_size);
 
 let mut engine = TransferEngine::new(source, destination, config)?
-    .with_verify_existing()?
     .with_s3_multipart_resume(resume)?;
 let progress = engine.run_tasks(manifest).await?;
 ```
@@ -175,7 +173,7 @@ use storage_transfer_lib::{TransferConfig, TransferEngine};
 
 let source = Operator::new(Fs::default().root("/data/input"))?;
 let destination = Operator::new(Fs::default().root("/data/output"))?;
-let mut engine = TransferEngine::new_local(source, destination, TransferConfig::default())?;
+let mut engine = TransferEngine::new(source, destination, TransferConfig::default())?;
 engine.run().await?;
 ```
 
@@ -185,8 +183,9 @@ the metadata supported by the destination.
 Reports retain relative `path` values and absolute paths for local endpoints.
 
 Supply non-overlapping roots and an existing source directory. For an `Fs` source,
-`TransferEngine::new_local` skips symbolic links (including dangling links) and
-hard-linked files (`nlink > 1` on Unix) by default. Call `with_skip_links(false)`
+Local filesystem (`fs`) sources automatically skip symbolic links (including
+dangling links) and hard-linked files (`nlink > 1` on Unix) by default. Set
+`config.listing.skip_links = false`
 to follow symbolic links within the source root (storing their contents at the
 link's relative path) and copy hard-linked files; links outside the root are
 still skipped and other link resolution errors fail the transfer. When following
@@ -247,7 +246,7 @@ use storage_transfer_lib::TransferLimits;
 let limits = TransferLimits::new(1024, 64)?.with_list_concurrency(8)?;
 ```
 
-For an S3 source with many small prefixes, `limits.with_flat_s3_listing()`
+For an S3 source with many small prefixes, `config.listing.flat_s3 = true`
 selects a delimiter-free listing. This can reduce LIST requests and uses one
 sequential pagination chain for the source. File copies remain concurrent.
 
@@ -387,7 +386,7 @@ destination writer closes successfully. A successful run returns the final
 `TransferProgress`; after an error, the receiver still exposes partial progress.
 Counters reset when a new transfer run starts.
 
-`run_with_report` writes JSONL records incrementally for attempted objects, followed by a final progress/error record when the run returns. For example:
+`engine.with_report(path)` writes JSONL records incrementally for attempted objects, followed by a final progress/error record when the run returns. For example:
 
 ```jsonl
 {"type":"object","path":"nested/example.bin","bytes":17,"status":"copied","error":null}
@@ -396,10 +395,10 @@ Counters reset when a new transfer run starts.
 
 Object statuses are `copied` or `failed`. A failed run can leave listed objects unattempted; the report is not a complete bucket inventory or a resume database. Process termination can leave a partial report without a `finished` record.
 
-Enable `engine.with_tolerate_errors(true)` to continue after `PermissionDenied`
+Set `config.tolerate_errors = true` to continue after `PermissionDenied`
 or `NotFound` during individual link resolution or object copies. With the
 option disabled, these failures (including dangling symlinks when
-`with_skip_links(false)` is set) stop the run.
+`config.listing.skip_links = false` is set) stop the run.
 Link resolution failures produce an `entry_error` record with the relative
 path and error. Copy failures use the existing `failed` object status. The run
 succeeds once the remaining entries finish. Other errors, including directory

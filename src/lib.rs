@@ -16,7 +16,9 @@ mod validation;
 mod worker;
 
 pub use common::{ObjectTask, TransferProgress};
-pub use config::{ReadConfig, RetryConfig, TimeoutConfig, TransferConfig, TransferLimits};
+pub use config::{
+    ListingConfig, ReadConfig, RetryConfig, TimeoutConfig, TransferConfig, TransferLimits,
+};
 pub use copy::copy_object;
 pub use engine::TransferEngine;
 pub use error::{Error, Result};

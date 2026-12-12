@@ -100,7 +100,7 @@ fn validate_operators(
     validate_writer(write, config.chunk_size)
 }
 
-pub(crate) fn validate_existing_policy(write: Capability, policy: ExistingPolicy) -> Result<()> {
+fn validate_existing_policy(write: Capability, policy: ExistingPolicy) -> Result<()> {
     if policy.is_create_only() && !write.write_with_if_not_exists {
         return Err(Error::Unsupported(
             "destination must support create-only writes".into(),
