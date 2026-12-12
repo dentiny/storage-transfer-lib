@@ -57,18 +57,21 @@ impl Report {
         source: &Operator,
         destination: &Operator,
     ) -> Result<()> {
-        self.append(&Record::Object {
-            path: &task.path,
-            source_path: full_path(source, &task.path),
-            destination_path: full_path(destination, &task.path),
-            bytes: task.metadata.content_length(),
-            status: match result {
-                Ok(CopyOutcome::Copied) => "copied",
-                Ok(CopyOutcome::SkippedExisting) => "skipped_existing",
-                Err(_) => "failed",
+        self.write_record(
+            &Record::Object {
+                path: &task.path,
+                source_path: full_path(source, &task.path),
+                destination_path: full_path(destination, &task.path),
+                bytes: task.metadata.content_length(),
+                status: match result {
+                    Ok(CopyOutcome::Copied) => "copied",
+                    Ok(CopyOutcome::SkippedExisting) => "skipped_existing",
+                    Err(_) => "failed",
+                },
+                error: result.as_ref().err().map(ToString::to_string),
             },
-            error: result.as_ref().err().map(ToString::to_string),
-        })
+            false,
+        )
         .await
     }
 
@@ -77,36 +80,37 @@ impl Report {
         progress: TransferProgress,
         result: &Result<TransferProgress>,
     ) -> Result<()> {
-        self.append_and_flush(&Record::Finished {
-            progress,
-            error: result.as_ref().err().map(ToString::to_string),
-        })
+        self.write_record(
+            &Record::Finished {
+                progress,
+                error: result.as_ref().err().map(ToString::to_string),
+            },
+            true,
+        )
         .await
     }
 
     pub async fn entry_error(&self, path: &str, error: &Error) -> Result<()> {
-        self.append(&Record::EntryError {
-            path,
-            error: error.to_string(),
-        })
+        self.write_record(
+            &Record::EntryError {
+                path,
+                error: error.to_string(),
+            },
+            false,
+        )
         .await
     }
 
-    async fn append(&self, record: &Record<'_>) -> Result<()> {
-        let mut bytes = serde_json::to_vec(record)
-            .map_err(|error| Error::Report(std::io::Error::other(error)))?;
-        bytes.push(b'\n');
-        let mut file = self.0.lock().await;
-        file.write_all(&bytes).await.map_err(Error::Report)
-    }
-
-    async fn append_and_flush(&self, record: &Record<'_>) -> Result<()> {
+    async fn write_record(&self, record: &Record<'_>, flush: bool) -> Result<()> {
         let mut bytes = serde_json::to_vec(record)
             .map_err(|error| Error::Report(std::io::Error::other(error)))?;
         bytes.push(b'\n');
         let mut file = self.0.lock().await;
         file.write_all(&bytes).await.map_err(Error::Report)?;
-        file.flush().await.map_err(Error::Report)
+        if flush {
+            file.flush().await.map_err(Error::Report)?;
+        }
+        Ok(())
     }
 }
 

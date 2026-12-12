@@ -7,13 +7,12 @@ use tokio::task::JoinSet;
 
 #[cfg(feature = "s3-multipart-resume")]
 use crate::S3MultipartResume;
-use crate::dest_cache::DestinationDirCache;
+use crate::copy::ObjectCopier;
+use crate::existing::{DestinationDirCache, ExistingLookup, ExistingPolicy};
 use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
-use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
 use crate::validation::{validate_config, validate_existing_policy, validate_transfer};
-use crate::verify::{ExistingLookup, ExistingPolicy};
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -224,12 +223,12 @@ impl TransferEngine {
         } else {
             layer.clone()
         };
-        let source = with_policies(
-            self.source.operator().clone().layer(source_layer),
-            &self.config,
-        );
-        let destination =
-            with_policies(self.destination.clone().layer(layer.clone()), &self.config);
+        let source = self
+            .config
+            .apply_policies(self.source.operator().clone().layer(source_layer));
+        let destination = self
+            .config
+            .apply_policies(self.destination.clone().layer(layer.clone()));
         let lister: Box<dyn DirectoryLister> = match (manifest, &self.source) {
             (Some(manifest), _) => Box::new(manifest),
             (None, Source::Local(_)) => {
@@ -249,6 +248,13 @@ impl TransferEngine {
         let queue = Arc::new(Mutex::new(queue));
         let dest_cache = (self.config.existing_policy.lookup() == Some(ExistingLookup::List))
             .then(DestinationDirCache::default);
+        #[cfg(feature = "s3-multipart-resume")]
+        let copier: Option<Arc<dyn ObjectCopier>> = self
+            .multipart
+            .clone()
+            .map(|resume| Arc::new(resume.into_copier(layer)) as Arc<dyn ObjectCopier>);
+        #[cfg(not(feature = "s3-multipart-resume"))]
+        let copier: Option<Arc<dyn ObjectCopier>> = None;
         let worker = CopyWorker {
             source,
             destination,
@@ -259,8 +265,7 @@ impl TransferEngine {
             report,
             tolerate_errors: self.tolerate_errors,
             dest_cache,
-            #[cfg(feature = "s3-multipart-resume")]
-            multipart: self.multipart.clone().map(|resume| (resume, layer)),
+            copier,
         };
         for _ in 0..self.config.limits.worker_count() {
             tasks.spawn(worker.clone().run());
