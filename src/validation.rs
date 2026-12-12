@@ -106,26 +106,17 @@ pub(crate) fn validate_existing_policy(write: Capability, policy: ExistingPolicy
             "destination must support create-only writes".into(),
         ));
     }
-    match policy {
-        ExistingPolicy::Overwrite | ExistingPolicy::Skip(ExistingLookup::Stat) => Ok(()),
-        ExistingPolicy::Verify(ExistingLookup::Stat) => {
-            if !write.stat {
-                return Err(Error::Unsupported(
-                    "checking existing objects requires destination stat".into(),
-                ));
-            }
-            Ok(())
-        }
-        ExistingPolicy::Skip(ExistingLookup::List)
-        | ExistingPolicy::Verify(ExistingLookup::List) => {
-            if !write.list {
-                return Err(Error::Unsupported(
-                    "listing existing objects requires destination list".into(),
-                ));
-            }
-            Ok(())
-        }
+    if matches!(policy, ExistingPolicy::Verify(_)) && !write.stat {
+        return Err(Error::Unsupported(
+            "checking existing objects requires destination stat".into(),
+        ));
     }
+    if policy.lookup() == Some(ExistingLookup::List) && !write.list {
+        return Err(Error::Unsupported(
+            "listing existing objects requires destination list".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_object(task: &ObjectTask) -> Result<()> {

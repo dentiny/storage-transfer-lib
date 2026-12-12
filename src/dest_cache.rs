@@ -22,6 +22,12 @@ enum DirListing {
     TooLarge,
 }
 
+pub(crate) enum CacheLookup {
+    Found(Metadata),
+    Missing,
+    Fallback,
+}
+
 struct CacheState {
     entries: HashMap<String, Arc<OnceCell<DirListing>>>,
     order: VecDeque<String>,
@@ -58,30 +64,24 @@ impl DestinationDirCache {
     }
 
     /// Looks up `path` on `destination` using a cached non-recursive directory
-    /// listing.
-    ///
-    /// Returns:
-    /// - `Ok(Some(Some(metadata)))` if the file is present in the listing.
-    /// - `Ok(Some(None))` if the file is absent from the listing.
-    /// - `Ok(None)` if the directory exceeded `max_dir_entries` and the caller
-    ///   should fall back to `destination.stat(path)`.
-    pub(crate) async fn lookup(
-        &self,
-        destination: &Operator,
-        path: &str,
-    ) -> Result<Option<Option<Metadata>>> {
+    /// listing, returning [`CacheLookup::Fallback`] when the directory exceeds
+    /// `max_dir_entries` so the caller can fall back to `destination.stat(path)`.
+    pub(crate) async fn lookup(&self, destination: &Operator, path: &str) -> Result<CacheLookup> {
         let (parent, file_name) = split_parent(path);
         if file_name.is_empty() {
-            return Ok(None);
+            return Ok(CacheLookup::Fallback);
         }
         let cell = self.cell_for(parent);
         let listing = cell
             .get_or_try_init(|| list_directory(destination, parent, self.max_dir_entries))
             .await?;
-        match listing {
-            DirListing::Complete(files) => Ok(Some(files.get(file_name).cloned())),
-            DirListing::TooLarge => Ok(None),
-        }
+        Ok(match listing {
+            DirListing::Complete(files) => match files.get(file_name) {
+                Some(metadata) => CacheLookup::Found(metadata.clone()),
+                None => CacheLookup::Missing,
+            },
+            DirListing::TooLarge => CacheLookup::Fallback,
+        })
     }
 
     fn cell_for(&self, parent: &str) -> Arc<OnceCell<DirListing>> {
@@ -89,10 +89,9 @@ impl DestinationDirCache {
         if let Some(cell) = state.entries.get(parent) {
             return cell.clone();
         }
-        while state.entries.len() >= self.max_cached_dirs {
-            let Some(oldest) = state.order.pop_front() else {
-                break;
-            };
+        if state.entries.len() >= self.max_cached_dirs
+            && let Some(oldest) = state.order.pop_front()
+        {
             state.entries.remove(&oldest);
         }
         let cell = Arc::new(OnceCell::new());
@@ -129,7 +128,9 @@ async fn list_directory(
                     continue;
                 }
                 let rel = entry.path().trim_start_matches('/');
-                let child = rel.strip_prefix(parent).unwrap_or(rel);
+                let Some(child) = rel.strip_prefix(parent) else {
+                    continue;
+                };
                 if child.is_empty() || child.contains('/') {
                     continue;
                 }
@@ -157,7 +158,7 @@ fn split_parent(path: &str) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DestinationDirCache, split_parent};
+    use super::{CacheLookup, DestinationDirCache, split_parent};
     use opendal::Operator;
     use opendal::services::Fs;
 
@@ -182,54 +183,31 @@ mod tests {
         let op = Operator::new(builder).unwrap();
 
         let cache = DestinationDirCache::default();
-        assert!(
-            cache
-                .lookup(&op, "root.txt")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_some_and(|m| m.is_file())
-        );
-        assert!(
-            cache
-                .lookup(&op, "missing.txt")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            cache
-                .lookup(&op, "sub/a.txt")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_some_and(|m| m.is_file())
-        );
-        assert!(
-            cache
-                .lookup(&op, "sub/c.txt")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            cache
-                .lookup(&op, "nonexistent/x.txt")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            cache.lookup(&op, "root.txt").await.unwrap(),
+            CacheLookup::Found(m) if m.is_file()
+        ));
+        assert!(matches!(
+            cache.lookup(&op, "missing.txt").await.unwrap(),
+            CacheLookup::Missing
+        ));
+        assert!(matches!(
+            cache.lookup(&op, "sub/a.txt").await.unwrap(),
+            CacheLookup::Found(m) if m.is_file()
+        ));
+        assert!(matches!(
+            cache.lookup(&op, "sub/c.txt").await.unwrap(),
+            CacheLookup::Missing
+        ));
+        assert!(matches!(
+            cache.lookup(&op, "nonexistent/x.txt").await.unwrap(),
+            CacheLookup::Missing
+        ));
 
         let small_cache = DestinationDirCache::with_limits(4, 1);
-        assert!(
-            small_cache
-                .lookup(&op, "sub/a.txt")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            small_cache.lookup(&op, "sub/a.txt").await.unwrap(),
+            CacheLookup::Fallback
+        ));
     }
 }

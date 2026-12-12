@@ -66,25 +66,27 @@ async fn handle(
     state: Arc<Mutex<Bucket>>,
 ) -> Result<Response<String>, Infallible> {
     let (req, input) = req.into_parts();
-    assert_eq!(req.uri.path(), "/bucket/prefix/large");
-    let content = read_body(input).await;
     let query: BTreeMap<_, _> =
         form_urlencoded::parse(req.uri.query().unwrap_or_default().as_bytes()).collect();
+    if req.method == Method::GET && query.get("list-type").map(|v| v.as_ref()) == Some("2") {
+        assert_eq!(req.uri.path(), "/bucket");
+        let s = state.lock().unwrap();
+        let contents = match &s.committed {
+            Some(bytes) => format!(
+                "<Contents><Key>prefix/large</Key><Size>{}</Size><ETag>\"complete\"</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>",
+                bytes.len()
+            ),
+            None => String::new(),
+        };
+        return Ok(ok(format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+        )));
+    }
+    assert_eq!(req.uri.path(), "/bucket/prefix/large");
+    let content = read_body(input).await;
     let mut s = state.lock().unwrap();
     let current_id = format!("upload-{}", s.initiated);
     let resp = match (req.method, query.get("uploadId"), query.get("partNumber")) {
-        (Method::GET, None, None) if query.get("list-type").map(|v| v.as_ref()) == Some("2") => {
-            let contents = match &s.committed {
-                Some(bytes) => format!(
-                    "<Contents><Key>prefix/file.bin</Key><Size>{}</Size><ETag>\"complete\"</ETag></Contents>",
-                    bytes.len()
-                ),
-                None => String::new(),
-            };
-            ok(format!(
-                "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
-            ))
-        }
         (Method::HEAD, _, _) => match &s.committed {
             Some(bytes) => Response::builder()
                 .header("content-length", bytes.len())
@@ -352,13 +354,23 @@ async fn default_skips_existing_multipart_destination_even_when_size_differs() {
         Some(&[1u8; 128][..])
     );
 
-    // Opt-in ExistingPolicy::Verify fails when destination size differs from source.
-    assert!(
-        fixture
-            .run_with(None, ExistingPolicy::Verify(ExistingLookup::Stat))
-            .await
-            .is_err()
-    );
+    // Skip(List) also skips existing multipart destinations via ListObjectsV2.
+    let progress = fixture
+        .run_with(None, ExistingPolicy::Skip(ExistingLookup::List))
+        .await
+        .unwrap();
+    assert_eq!(progress.copied_objects, 0);
+    assert_eq!(progress.read_bytes, 0);
+
+    // Opt-in ExistingPolicy::Verify fails when destination size differs from source (both Stat and List).
+    for lookup in [ExistingLookup::Stat, ExistingLookup::List] {
+        assert!(
+            fixture
+                .run_with(None, ExistingPolicy::Verify(lookup))
+                .await
+                .is_err()
+        );
+    }
 
     // Opt-in ExistingPolicy::Overwrite overwrites the existing multipart destination directly.
     let progress = fixture

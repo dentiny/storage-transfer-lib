@@ -247,8 +247,7 @@ impl TransferEngine {
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
-        let dest_cache = (self.config.existing_policy.lookup() == Some(ExistingLookup::List)
-            && destination.info().capability().list)
+        let dest_cache = (self.config.existing_policy.lookup() == Some(ExistingLookup::List))
             .then(DestinationDirCache::default);
         let worker = CopyWorker {
             source,

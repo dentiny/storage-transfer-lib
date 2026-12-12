@@ -52,25 +52,18 @@ pub(crate) async fn copy_prepared(
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    match config.existing_policy {
-        ExistingPolicy::Overwrite => {}
-        ExistingPolicy::Skip(lookup) => {
-            if let Some(target) =
-                lookup_existing(destination, &task.path, lookup, dest_cache).await?
-            {
-                ensure_file(&task.path, &target)?;
-                return Ok(CopyOutcome::SkippedExisting);
-            }
-        }
-        ExistingPolicy::Verify(lookup) => {
-            if let Some(target) =
-                lookup_existing(destination, &task.path, lookup, dest_cache).await?
-            {
+    if let Some(lookup) = config.existing_policy.lookup()
+        && let Some(target) = lookup_existing(destination, &task.path, lookup, dest_cache).await?
+    {
+        match config.existing_policy {
+            ExistingPolicy::Skip(_) => ensure_file(&task.path, &target)?,
+            ExistingPolicy::Verify(_) => {
                 let metadata = source.stat(&task.path).await?;
                 verify_metadata(&task.path, &metadata, &target)?;
-                return Ok(CopyOutcome::SkippedExisting);
             }
+            ExistingPolicy::Overwrite => unreachable!(),
         }
+        return Ok(CopyOutcome::SkippedExisting);
     }
     let pipeline = size > config.chunk_size as u64;
     // When pipelining multi-chunk objects, split the caller's prefetch budget

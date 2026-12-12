@@ -1,6 +1,6 @@
 use opendal::{ErrorKind, Metadata, Operator};
 
-use crate::dest_cache::DestinationDirCache;
+use crate::dest_cache::{CacheLookup, DestinationDirCache};
 use crate::{Error, Result};
 
 /// Strategy used to fetch existing destination object metadata.
@@ -62,9 +62,12 @@ pub(crate) async fn lookup_existing(
 ) -> Result<Option<Metadata>> {
     if lookup == ExistingLookup::List
         && let Some(cache) = dest_cache
-        && let Some(result) = cache.lookup(destination, path).await?
     {
-        return Ok(result);
+        match cache.lookup(destination, path).await? {
+            CacheLookup::Found(metadata) => return Ok(Some(metadata)),
+            CacheLookup::Missing => return Ok(None),
+            CacheLookup::Fallback => {}
+        }
     }
     if destination.info().capability().stat {
         existing_metadata(destination, path).await
