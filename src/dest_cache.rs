@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures_util::TryStreamExt;
-use opendal::{ErrorKind, Operator};
+use opendal::{ErrorKind, Metadata, Operator};
 use tokio::sync::OnceCell;
 
 use crate::{Error, Result};
@@ -18,7 +18,7 @@ const DEFAULT_MAX_CACHED_DIRS: usize = 4096;
 const DEFAULT_MAX_DIR_ENTRIES: usize = 100_000;
 
 enum DirListing {
-    Complete(HashSet<String>),
+    Complete(HashMap<String, Metadata>),
     TooLarge,
 }
 
@@ -57,19 +57,19 @@ impl DestinationDirCache {
         }
     }
 
-    /// Checks whether `path` already exists as a file on `destination` using
-    /// a cached non-recursive directory listing.
+    /// Looks up `path` on `destination` using a cached non-recursive directory
+    /// listing.
     ///
     /// Returns:
-    /// - `Ok(Some(true))` if the file is present in the directory listing.
-    /// - `Ok(Some(false))` if the file is absent from the directory listing.
+    /// - `Ok(Some(Some(metadata)))` if the file is present in the listing.
+    /// - `Ok(Some(None))` if the file is absent from the listing.
     /// - `Ok(None)` if the directory exceeded `max_dir_entries` and the caller
     ///   should fall back to `destination.stat(path)`.
-    pub(crate) async fn check_existing(
+    pub(crate) async fn lookup(
         &self,
         destination: &Operator,
         path: &str,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<Option<Metadata>>> {
         let (parent, file_name) = split_parent(path);
         if file_name.is_empty() {
             return Ok(None);
@@ -79,7 +79,7 @@ impl DestinationDirCache {
             .get_or_try_init(|| list_directory(destination, parent, self.max_dir_entries))
             .await?;
         match listing {
-            DirListing::Complete(files) => Ok(Some(files.contains(file_name))),
+            DirListing::Complete(files) => Ok(Some(files.get(file_name).cloned())),
             DirListing::TooLarge => Ok(None),
         }
     }
@@ -116,12 +116,12 @@ async fn list_directory(
     {
         Ok(lister) => lister,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(DirListing::Complete(HashSet::new()));
+            return Ok(DirListing::Complete(HashMap::new()));
         }
         Err(error) => return Err(Error::from(error)),
     };
 
-    let mut files = HashSet::new();
+    let mut files = HashMap::new();
     loop {
         match lister.try_next().await {
             Ok(Some(entry)) => {
@@ -136,11 +136,11 @@ async fn list_directory(
                 if files.len() >= max_dir_entries {
                     return Ok(DirListing::TooLarge);
                 }
-                files.insert(child.to_owned());
+                files.insert(child.to_owned(), entry.metadata().clone());
             }
             Ok(None) => return Ok(DirListing::Complete(files)),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(DirListing::Complete(HashSet::new()));
+                return Ok(DirListing::Complete(HashMap::new()));
             }
             Err(error) => return Err(Error::from(error)),
         }
@@ -182,34 +182,54 @@ mod tests {
         let op = Operator::new(builder).unwrap();
 
         let cache = DestinationDirCache::default();
-        assert_eq!(
-            cache.check_existing(&op, "root.txt").await.unwrap(),
-            Some(true)
-        );
-        assert_eq!(
-            cache.check_existing(&op, "missing.txt").await.unwrap(),
-            Some(false)
-        );
-        assert_eq!(
-            cache.check_existing(&op, "sub/a.txt").await.unwrap(),
-            Some(true)
-        );
-        assert_eq!(
-            cache.check_existing(&op, "sub/c.txt").await.unwrap(),
-            Some(false)
-        );
-        assert_eq!(
+        assert!(
             cache
-                .check_existing(&op, "nonexistent/x.txt")
+                .lookup(&op, "root.txt")
                 .await
-                .unwrap(),
-            Some(false)
+                .unwrap()
+                .unwrap()
+                .is_some_and(|m| m.is_file())
+        );
+        assert!(
+            cache
+                .lookup(&op, "missing.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(&op, "sub/a.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some_and(|m| m.is_file())
+        );
+        assert!(
+            cache
+                .lookup(&op, "sub/c.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(&op, "nonexistent/x.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
         );
 
         let small_cache = DestinationDirCache::with_limits(4, 1);
-        assert_eq!(
-            small_cache.check_existing(&op, "sub/a.txt").await.unwrap(),
-            None
+        assert!(
+            small_cache
+                .lookup(&op, "sub/a.txt")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

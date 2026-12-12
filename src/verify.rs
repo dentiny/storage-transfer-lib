@@ -1,17 +1,76 @@
 use opendal::{ErrorKind, Metadata, Operator};
 
+use crate::dest_cache::DestinationDirCache;
 use crate::{Error, Result};
 
-/// How to handle destination objects that already exist.
+/// Strategy used to fetch existing destination object metadata.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ExistingPolicy {
-    /// Skip existing destination objects without fetching source metadata or
-    /// comparing size, ETag, or modification time. Writes remain create-only.
+pub enum ExistingLookup {
+    /// Issue a per-object `stat` (`HEAD`) request against the destination.
     #[default]
-    Skip,
-    /// Verify existing destination object metadata against the source before
+    Stat,
+    /// Batch-list destination directory prefixes (`ListObjectsV2`, up to 1,000
+    /// keys per page) into a bounded local cache, falling back to `stat` for
+    /// oversized directories.
+    List,
+}
+
+/// How to handle destination objects that already exist.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExistingPolicy {
+    /// Do not check whether destination objects already exist; write directly
+    /// and overwrite any existing object at the destination path.
+    Overwrite,
+    /// Check whether the destination object already exists using the given
+    /// lookup strategy and skip it without fetching source metadata or
+    /// comparing size, ETag, or modification time. Writes remain create-only.
+    Skip(ExistingLookup),
+    /// Check whether the destination object already exists using the given
+    /// lookup strategy and verify its metadata against the source before
     /// skipping. Writes remain create-only.
-    Verify,
+    Verify(ExistingLookup),
+}
+
+impl Default for ExistingPolicy {
+    fn default() -> Self {
+        Self::Skip(ExistingLookup::Stat)
+    }
+}
+
+impl ExistingPolicy {
+    /// Returns the destination lookup strategy when existing objects are
+    /// checked, or `None` for [`Self::Overwrite`].
+    pub fn lookup(self) -> Option<ExistingLookup> {
+        match self {
+            Self::Overwrite => None,
+            Self::Skip(lookup) | Self::Verify(lookup) => Some(lookup),
+        }
+    }
+
+    /// Returns `true` when destination writes must not overwrite existing
+    /// objects (`if_not_exists` / `If-None-Match: *`).
+    pub fn is_create_only(self) -> bool {
+        !matches!(self, Self::Overwrite)
+    }
+}
+
+pub(crate) async fn lookup_existing(
+    destination: &Operator,
+    path: &str,
+    lookup: ExistingLookup,
+    dest_cache: Option<&DestinationDirCache>,
+) -> Result<Option<Metadata>> {
+    if lookup == ExistingLookup::List
+        && let Some(cache) = dest_cache
+        && let Some(result) = cache.lookup(destination, path).await?
+    {
+        return Ok(result);
+    }
+    if destination.info().capability().stat {
+        existing_metadata(destination, path).await
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) async fn verify_existing(

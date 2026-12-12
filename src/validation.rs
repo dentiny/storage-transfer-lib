@@ -4,7 +4,7 @@ use opendal::raw::normalize_path;
 use opendal::{Capability, EntryMode, ErrorKind, Operator};
 
 use crate::config::validate_limit;
-use crate::{Error, ExistingPolicy, ObjectTask, Result, TransferConfig};
+use crate::{Error, ExistingLookup, ExistingPolicy, ObjectTask, Result, TransferConfig};
 
 // Reject ancestors and out-of-directory entries before scheduling more work.
 // Immediate children also ensure that a descendant cannot be visited twice.
@@ -91,17 +91,41 @@ fn validate_operators(
 ) -> Result<()> {
     let read = source.info().capability();
     let write = destination.info().capability();
-    if !read.read || !read.stat || !write.write || !write.write_with_if_not_exists {
+    if !read.read || !read.stat || !write.write {
         return Err(Error::Unsupported(
-            "source must support stat/read and destination must support create-only writes".into(),
+            "source must support stat/read and destination must support writes".into(),
         ));
     }
-    if config.existing_policy == ExistingPolicy::Verify && !write.stat {
-        return Err(Error::Unsupported(
-            "checking existing objects requires destination stat".into(),
-        ));
-    }
+    validate_existing_policy(write, config.existing_policy)?;
     validate_writer(write, config.chunk_size)
+}
+
+pub(crate) fn validate_existing_policy(write: Capability, policy: ExistingPolicy) -> Result<()> {
+    if policy.is_create_only() && !write.write_with_if_not_exists {
+        return Err(Error::Unsupported(
+            "destination must support create-only writes".into(),
+        ));
+    }
+    match policy {
+        ExistingPolicy::Overwrite | ExistingPolicy::Skip(ExistingLookup::Stat) => Ok(()),
+        ExistingPolicy::Verify(ExistingLookup::Stat) => {
+            if !write.stat {
+                return Err(Error::Unsupported(
+                    "checking existing objects requires destination stat".into(),
+                ));
+            }
+            Ok(())
+        }
+        ExistingPolicy::Skip(ExistingLookup::List)
+        | ExistingPolicy::Verify(ExistingLookup::List) => {
+            if !write.list {
+                return Err(Error::Unsupported(
+                    "listing existing objects requires destination list".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_object(task: &ObjectTask) -> Result<()> {

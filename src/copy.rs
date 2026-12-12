@@ -8,7 +8,7 @@ use crate::dest_cache::DestinationDirCache;
 use crate::operator::with_policies;
 use crate::validation::{validate_config, validate_copy, validate_source_size};
 use crate::verify::{
-    ExistingPolicy, ensure_file, existing_metadata, verify_existing, verify_metadata,
+    ExistingPolicy, ensure_file, lookup_existing, verify_existing, verify_metadata,
 };
 use crate::{
     Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig, TransferProgress,
@@ -52,24 +52,25 @@ pub(crate) async fn copy_prepared(
 ) -> Result<CopyOutcome> {
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    if config.existing_policy == ExistingPolicy::Skip
-        && let Some(cache) = dest_cache
-        && let Some(exists) = cache.check_existing(destination, &task.path).await?
-    {
-        if exists {
-            return Ok(CopyOutcome::SkippedExisting);
-        }
-    } else if destination.info().capability().stat
-        && let Some(target) = existing_metadata(destination, &task.path).await?
-    {
-        match config.existing_policy {
-            ExistingPolicy::Skip => ensure_file(&task.path, &target)?,
-            ExistingPolicy::Verify => {
-                let metadata = source.stat(&task.path).await?;
-                verify_metadata(&task.path, &metadata, &target)?;
+    match config.existing_policy {
+        ExistingPolicy::Overwrite => {}
+        ExistingPolicy::Skip(lookup) => {
+            if let Some(target) =
+                lookup_existing(destination, &task.path, lookup, dest_cache).await?
+            {
+                ensure_file(&task.path, &target)?;
+                return Ok(CopyOutcome::SkippedExisting);
             }
         }
-        return Ok(CopyOutcome::SkippedExisting);
+        ExistingPolicy::Verify(lookup) => {
+            if let Some(target) =
+                lookup_existing(destination, &task.path, lookup, dest_cache).await?
+            {
+                let metadata = source.stat(&task.path).await?;
+                verify_metadata(&task.path, &metadata, &target)?;
+                return Ok(CopyOutcome::SkippedExisting);
+            }
+        }
     }
     let pipeline = size > config.chunk_size as u64;
     // When pipelining multi-chunk objects, split the caller's prefetch budget
@@ -115,7 +116,12 @@ pub(crate) async fn copy_prepared(
     validate_source_size(size, metadata.content_length(), first.is_some())?;
     let write = WriteOptions {
         concurrent: config.limits.write_concurrency(),
-        ..write_options(&metadata, destination.info().capability(), write_chunk_size)
+        ..write_options(
+            &metadata,
+            destination.info().capability(),
+            write_chunk_size,
+            config.existing_policy.is_create_only(),
+        )
     };
     let write_result = if pipeline && first.is_some() {
         let (tx, rx) = mpsc::channel(channel_capacity);
@@ -136,12 +142,13 @@ pub(crate) async fn copy_prepared(
     match write_result {
         Ok(()) => Ok(CopyOutcome::Copied),
         Err(Error::Storage(error))
-            if matches!(
-                error.kind(),
-                ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-            ) =>
+            if config.existing_policy.is_create_only()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                ) =>
         {
-            if config.existing_policy == ExistingPolicy::Skip
+            if matches!(config.existing_policy, ExistingPolicy::Skip(_))
                 || verify_existing(destination, &task.path, &metadata).await?
             {
                 Ok(CopyOutcome::SkippedExisting)
@@ -224,9 +231,14 @@ impl<T> Stream for ChannelStream<T> {
     }
 }
 
-fn write_options(metadata: &Metadata, capability: Capability, chunk_size: usize) -> WriteOptions {
+fn write_options(
+    metadata: &Metadata,
+    capability: Capability,
+    chunk_size: usize,
+    if_not_exists: bool,
+) -> WriteOptions {
     WriteOptions {
-        if_not_exists: true,
+        if_not_exists,
         chunk: Some(chunk_size),
         content_type: metadata
             .content_type()

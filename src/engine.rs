@@ -12,8 +12,8 @@ use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalListe
 use crate::operator::with_policies;
 use crate::report::Report;
 use crate::stats::StatsRun;
-use crate::validation::{validate_config, validate_transfer};
-use crate::verify::ExistingPolicy;
+use crate::validation::{validate_config, validate_existing_policy, validate_transfer};
+use crate::verify::{ExistingLookup, ExistingPolicy};
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -120,36 +120,25 @@ impl TransferEngine {
     }
 
     /// Configure how existing destination objects are handled.
-    /// Defaults to [`ExistingPolicy::Skip`]. Writes remain create-only.
+    /// Defaults to [`ExistingPolicy::Skip`] with [`ExistingLookup::Stat`].
     ///
     /// # Errors
-    /// [`ExistingPolicy::Verify`] requires the destination to support stat.
+    /// Returns an error if the destination lacks capabilities required by `policy`.
     pub fn with_existing_policy(mut self, policy: ExistingPolicy) -> Result<Self> {
-        if policy == ExistingPolicy::Verify && !self.destination.info().capability().stat {
-            return Err(Error::Unsupported(
-                "checking existing objects requires destination stat".into(),
-            ));
-        }
+        validate_existing_policy(self.destination.info().capability(), policy)?;
         self.config.existing_policy = policy;
         Ok(self)
     }
 
     /// Verify existing destination object metadata instead of blindly skipping
     /// existing destination objects. Shorthand for
-    /// [`Self::with_existing_policy`] with [`ExistingPolicy::Verify`].
+    /// [`Self::with_existing_policy`] with
+    /// `ExistingPolicy::Verify(ExistingLookup::Stat)`.
     ///
     /// # Errors
-    /// The destination must support stat.
+    /// The destination must support stat and create-only writes.
     pub fn with_verify_existing(self) -> Result<Self> {
-        self.with_existing_policy(ExistingPolicy::Verify)
-    }
-
-    /// Enable or disable batched per-directory destination `ListObjectsV2`
-    /// caching when [`ExistingPolicy::Skip`] is active. Disabled by default
-    /// (falls back to per-object destination `stat`).
-    pub fn with_batch_list_existing(mut self, enabled: bool) -> Self {
-        self.config.batch_list_existing = enabled;
-        self
+        self.with_existing_policy(ExistingPolicy::Verify(ExistingLookup::Stat))
     }
 
     /// Enable restart-safe multipart for large objects on an S3 destination.
@@ -258,8 +247,7 @@ impl TransferEngine {
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
-        let dest_cache = (self.config.batch_list_existing
-            && self.config.existing_policy == ExistingPolicy::Skip
+        let dest_cache = (self.config.existing_policy.lookup() == Some(ExistingLookup::List)
             && destination.info().capability().list)
             .then(DestinationDirCache::default);
         let worker = CopyWorker {

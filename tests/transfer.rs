@@ -319,10 +319,12 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
 
 #[tokio::test]
 async fn default_skips_existing_without_source_stat_or_metadata_verification() {
+    use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
+
     let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
     let mut engine = bucket
         .engine(TransferLimits::new(2, 1).unwrap())
-        .with_existing_policy(storage_transfer_lib::ExistingPolicy::Skip)
+        .with_existing_policy(ExistingPolicy::Skip(ExistingLookup::Stat))
         .unwrap();
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 0);
@@ -339,35 +341,62 @@ async fn default_skips_existing_without_source_stat_or_metadata_verification() {
 }
 
 #[tokio::test]
-async fn batch_list_existing_replaces_per_object_destination_head() {
+async fn existing_policy_overwrite_and_list_lookup() {
+    use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
+
     let sizes = vec![17; 50];
 
-    // Default (batch_list_existing = false) uses per-object destination HEADs.
+    // Default (Skip(Stat)) uses per-object destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
     let mut engine = bucket.engine(TransferLimits::new(8, 8).unwrap());
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 0);
     bucket.assert_destination_lookup_requests(0, 50);
 
-    // Opt-in existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
+    // Overwrite skips all destination checks (0 LISTs, 0 HEADs) and overwrites directly.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
     let mut engine = bucket
         .engine(TransferLimits::new(8, 8).unwrap())
-        .with_batch_list_existing(true);
+        .with_existing_policy(ExistingPolicy::Overwrite)
+        .unwrap();
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 50);
+    bucket.assert_completed(8);
+    bucket.assert_destination_lookup_requests(0, 0);
+
+    // Skip(List) with existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
+    let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
+    let mut engine = bucket
+        .engine(TransferLimits::new(8, 8).unwrap())
+        .with_existing_policy(ExistingPolicy::Skip(ExistingLookup::List))
+        .unwrap();
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.listed_objects, 50);
     assert_eq!(summary.copied_objects, 0);
     bucket.assert_destination_unchanged();
     bucket.assert_destination_lookup_requests(1, 0);
 
-    // Opt-in new objects: 1 destination ListObjectsV2, 0 destination HEADs.
+    // Skip(List) with new objects: 1 destination ListObjectsV2, 0 destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::None);
     let mut engine = bucket
         .engine(TransferLimits::new(8, 8).unwrap())
-        .with_batch_list_existing(true);
+        .with_existing_policy(ExistingPolicy::Skip(ExistingLookup::List))
+        .unwrap();
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 50);
     bucket.assert_completed(8);
+    bucket.assert_destination_lookup_requests(1, 0);
+
+    // Verify(List) with matching existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
+    let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
+    let mut engine = bucket
+        .engine(TransferLimits::new(8, 8).unwrap())
+        .with_existing_policy(ExistingPolicy::Verify(ExistingLookup::List))
+        .unwrap();
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.listed_objects, 50);
+    assert_eq!(summary.copied_objects, 0);
+    bucket.assert_destination_unchanged();
     bucket.assert_destination_lookup_requests(1, 0);
 }
 

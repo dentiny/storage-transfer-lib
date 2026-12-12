@@ -522,6 +522,10 @@ impl TestBucket {
         request: &Request<Buffer>,
         object: &mut ObjectState,
     ) -> Option<Response<Buffer>> {
+        if !request.headers().contains_key("if-none-match") {
+            object.existing = None;
+            return None;
+        }
         assert_eq!(request.headers()["if-none-match"], "*");
         if matches!(self.fault, Fault::ConcurrentDestination) {
             object.existing = Some(b"original destination data");

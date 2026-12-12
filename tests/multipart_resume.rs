@@ -21,8 +21,8 @@ use opendal::{
     services::{Fs, S3},
 };
 use storage_transfer_lib::{
-    ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume, TransferConfig,
-    TransferEngine, TransferProgress,
+    ExistingLookup, ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume,
+    TransferConfig, TransferEngine, TransferProgress,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -140,8 +140,10 @@ async fn handle(
         }
         (Method::POST, Some(id), None) => {
             assert_eq!(id.as_ref(), current_id);
-            assert_eq!(req.headers["if-none-match"], "*");
-            assert!(s.committed.is_none());
+            if let Some(if_none_match) = req.headers.get("if-none-match") {
+                assert_eq!(if_none_match, "*");
+                assert!(s.committed.is_none());
+            }
             let xml = String::from_utf8(content).unwrap();
             assert!(
                 xml.contains("<PartNumber>1</PartNumber>")
@@ -202,7 +204,8 @@ impl Fixture {
     }
 
     async fn run(&self, upload_id: Option<&str>) -> TransferResult<TransferProgress> {
-        self.run_with(upload_id, ExistingPolicy::Skip).await
+        self.run_with(upload_id, ExistingPolicy::Skip(ExistingLookup::Stat))
+            .await
     }
 
     async fn run_with(
@@ -330,12 +333,14 @@ async fn recognizes_completion_when_response_is_lost() {
 
 #[tokio::test]
 async fn default_skips_existing_multipart_destination_even_when_size_differs() {
+    let expected = vec![9; SIZE];
     let fixture = Fixture::new(
         Bucket {
             committed: Some(vec![1; 128]),
+            allow_second: true,
             ..Bucket::default()
         },
-        &vec![9; SIZE],
+        &expected,
     )
     .await;
     // Default behavior skips without failing or reading source.
@@ -350,8 +355,20 @@ async fn default_skips_existing_multipart_destination_even_when_size_differs() {
     // Opt-in ExistingPolicy::Verify fails when destination size differs from source.
     assert!(
         fixture
-            .run_with(None, ExistingPolicy::Verify)
+            .run_with(None, ExistingPolicy::Verify(ExistingLookup::Stat))
             .await
             .is_err()
+    );
+
+    // Opt-in ExistingPolicy::Overwrite overwrites the existing multipart destination directly.
+    let progress = fixture
+        .run_with(None, ExistingPolicy::Overwrite)
+        .await
+        .unwrap();
+    assert_eq!(progress.copied_objects, 1);
+    assert_eq!(progress.read_bytes, SIZE as u64);
+    assert_eq!(
+        fixture.bucket.lock().unwrap().committed.as_deref(),
+        Some(expected.as_slice())
     );
 }
