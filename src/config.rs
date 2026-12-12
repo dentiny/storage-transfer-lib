@@ -202,14 +202,14 @@ impl Default for ReadConfig {
 /// How source directories/prefixes are traversed during listing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ListingMode {
-    /// Traverse directories/prefixes hierarchically (with `/` delimiter on S3)
-    /// across concurrent listing workers.
+    /// Traverse directories/prefixes hierarchically (with `/` delimiter on
+    /// object stores) across concurrent listing workers.
     #[default]
     Hierarchical,
-    /// List an S3 source without a delimiter using a single pagination chain.
-    /// Reduces LIST requests for many small prefixes; falls back to
-    /// hierarchical listing for non-S3 sources.
-    FlatS3,
+    /// List the source recursively without a delimiter using a single
+    /// pagination chain. Reduces LIST requests on object stores (S3, GCS,
+    /// Azure Blob, etc.) with many small prefixes.
+    Flat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

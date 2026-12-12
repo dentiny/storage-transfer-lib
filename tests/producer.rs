@@ -73,7 +73,7 @@ async fn lists_s3_objects_without_a_delimiter_when_enabled() {
     let (producer, mut queue) = BucketProducer::with_mode(
         DirectoryBucket::flat_source(),
         limits,
-        storage_transfer_lib::ListingMode::FlatS3,
+        storage_transfer_lib::ListingMode::Flat,
     );
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(producer.run(), async {

@@ -246,7 +246,7 @@ use storage_transfer_lib::TransferLimits;
 let limits = TransferLimits::new(1024, 64)?.with_list_concurrency(8)?;
 ```
 
-For an S3 source with many small prefixes, `config.listing.mode = ListingMode::FlatS3`
+For an object-store source (S3, GCS, Azure Blob, etc.) with many small prefixes, `config.listing.mode = ListingMode::Flat`
 selects a delimiter-free listing. This can reduce LIST requests and uses one
 sequential pagination chain for the source. File copies remain concurrent.
 

@@ -12,8 +12,10 @@ pub(crate) struct OpenDalLister {
 
 impl OpenDalLister {
     pub(crate) fn new(source: Operator, mode: ListingMode) -> Self {
-        let recursive = mode == ListingMode::FlatS3 && source.info().scheme() == "s3";
-        Self { source, recursive }
+        Self {
+            source,
+            recursive: mode == ListingMode::Flat,
+        }
     }
 }
 
