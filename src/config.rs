@@ -1,4 +1,4 @@
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use opendal::Operator;
@@ -18,118 +18,41 @@ const MAX_LIST_PAGE_SIZE: usize = 1000;
 const DEFAULT_LIST_CONCURRENCY: usize = 128;
 const DEFAULT_COPY_CONCURRENCY: usize = 64;
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
-const DEFAULT_MAX_PARTS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
+const DEFAULT_MAX_PARTS: u64 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransferLimits {
-    max_queued_objects: NonZeroUsize,
-    max_ongoing_http_requests: NonZeroUsize,
-    list_concurrency: NonZeroUsize,
-    copy_concurrency: Option<NonZeroUsize>,
-    write_concurrency: NonZeroUsize,
-    max_parts: NonZeroU64,
+    /// Maximum waiting object descriptors in the copy queue (`1024` by default).
+    pub max_queued_objects: usize,
+    /// Shared HTTP request budget across source and destination (`64` by default).
+    pub max_ongoing_http_requests: usize,
+    /// Maximum simultaneous directory-list tasks (`128` by default).
+    /// HTTP listing requests still share the engine's HTTP concurrency limit.
+    pub list_concurrency: usize,
+    /// Maximum simultaneous object-copy worker tasks.
+    /// Defaults to `None`, which uses `max_ongoing_http_requests.min(64)`.
+    /// Values above `max_ongoing_http_requests` are capped at runtime.
+    pub copy_concurrency: Option<usize>,
+    /// Maximum concurrent writes per object (`1` by default).
+    /// Values above `max_ongoing_http_requests` are capped at runtime.
+    pub write_concurrency: usize,
+    /// Maximum number of write parts per object (`10,000` by default).
+    pub max_parts: u64,
 }
 
 impl TransferLimits {
-    pub fn new(max_queued_objects: usize, max_ongoing_http_requests: usize) -> Result<Self> {
-        Ok(Self {
-            max_queued_objects: validate_limit("max_queued_objects", max_queued_objects)?,
-            max_ongoing_http_requests: validate_limit(
-                "max_ongoing_http_requests",
-                max_ongoing_http_requests,
-            )?,
-            list_concurrency: validate_limit("list_concurrency", DEFAULT_LIST_CONCURRENCY)?,
-            copy_concurrency: None,
-            write_concurrency: NonZeroUsize::MIN,
-            max_parts: DEFAULT_MAX_PARTS,
-        })
-    }
-
-    /// Set the maximum simultaneous directory-list tasks (128 by default).
-    /// HTTP listing requests still share the engine's HTTP concurrency limit.
-    ///
-    /// # Errors
-    /// Returns an error for zero or values above Tokio's semaphore limit.
-    pub fn with_list_concurrency(mut self, concurrency: usize) -> Result<Self> {
-        self.list_concurrency = validate_limit("list_concurrency", concurrency)?;
-        Ok(self)
-    }
-
-    /// Maximum simultaneous directory-list tasks.
-    pub fn list_concurrency(self) -> usize {
-        self.list_concurrency.get()
-    }
-
-    /// Set the maximum simultaneous object-copy worker tasks.
-    ///
-    /// By default this is `max_ongoing_http_requests.min(64)`. Increasing this
-    /// up to `max_ongoing_http_requests` improves throughput for small and
-    /// medium objects over high-latency WAN links.
-    ///
-    /// # Errors
-    /// Returns an error for zero or values above Tokio's semaphore limit.
-    pub fn with_copy_concurrency(mut self, concurrency: usize) -> Result<Self> {
-        self.copy_concurrency = Some(
-            validate_limit("copy_concurrency", concurrency)?.min(self.max_ongoing_http_requests),
-        );
-        Ok(self)
-    }
-
-    /// Maximum simultaneous object-copy worker tasks.
-    pub fn copy_concurrency(self) -> usize {
-        self.copy_concurrency
-            .map(NonZeroUsize::get)
-            .unwrap_or_else(|| {
-                self.max_ongoing_http_requests()
-                    .min(DEFAULT_COPY_CONCURRENCY)
-            })
-    }
-
-    /// Set the maximum concurrent writes per object (one by default).
-    ///
-    /// The value is capped by the shared HTTP request limit.
-    ///
-    /// # Errors
-    /// Returns an error for zero or values above Tokio's semaphore limit.
-    pub fn with_write_concurrency(mut self, concurrency: usize) -> Result<Self> {
-        self.write_concurrency =
-            validate_limit("write_concurrency", concurrency)?.min(self.max_ongoing_http_requests);
-        Ok(self)
-    }
-
-    /// Maximum concurrent writes per object.
-    pub fn write_concurrency(self) -> usize {
-        self.write_concurrency.get()
-    }
-
-    /// Set the maximum number of write parts per object (10,000 by default).
-    ///
-    /// # Errors
-    /// Returns an error for zero.
-    pub fn with_max_parts(mut self, max_parts: u64) -> Result<Self> {
-        self.max_parts = NonZeroU64::new(max_parts).ok_or(Error::InvalidConfig("max_parts"))?;
-        Ok(self)
-    }
-
-    /// Maximum number of write parts per object.
-    pub fn max_parts(self) -> NonZeroU64 {
-        self.max_parts
-    }
-
-    pub fn max_queued_objects(self) -> usize {
-        self.max_queued_objects.get()
-    }
-
     pub fn list_page_size(self) -> usize {
-        self.max_queued_objects().min(MAX_LIST_PAGE_SIZE)
+        self.max_queued_objects.min(MAX_LIST_PAGE_SIZE)
     }
 
-    pub(crate) fn worker_count(self) -> usize {
-        self.copy_concurrency()
+    pub(crate) fn effective_copy_concurrency(self) -> usize {
+        self.copy_concurrency
+            .unwrap_or(DEFAULT_COPY_CONCURRENCY)
+            .min(self.max_ongoing_http_requests)
     }
 
-    pub fn max_ongoing_http_requests(self) -> usize {
-        self.max_ongoing_http_requests.get()
+    pub(crate) fn effective_write_concurrency(self) -> usize {
+        self.write_concurrency.min(self.max_ongoing_http_requests)
     }
 }
 
@@ -141,11 +64,14 @@ pub(crate) fn validate_limit(field: &'static str, value: usize) -> Result<NonZer
 
 impl Default for TransferLimits {
     fn default() -> Self {
-        Self::new(
-            DEFAULT_MAX_QUEUED_OBJECTS,
-            DEFAULT_MAX_ONGOING_HTTP_REQUESTS,
-        )
-        .expect("default limits are valid")
+        Self {
+            max_queued_objects: DEFAULT_MAX_QUEUED_OBJECTS,
+            max_ongoing_http_requests: DEFAULT_MAX_ONGOING_HTTP_REQUESTS,
+            list_concurrency: DEFAULT_LIST_CONCURRENCY,
+            copy_concurrency: None,
+            write_concurrency: 1,
+            max_parts: DEFAULT_MAX_PARTS,
+        }
     }
 }
 

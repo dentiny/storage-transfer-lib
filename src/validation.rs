@@ -1,5 +1,3 @@
-use std::num::NonZeroU64;
-
 use opendal::raw::normalize_path;
 use opendal::{Capability, EntryMode, ErrorKind, Operator};
 
@@ -49,7 +47,7 @@ pub(crate) fn validate_copy(
     validate_operators(source, destination, config)?;
     object_write_chunk_size(
         task.metadata.content_length(),
-        config.limits.max_parts(),
+        config.limits.max_parts,
         destination.info().capability(),
         config.chunk_size,
     )
@@ -150,11 +148,11 @@ fn validate_writer(write: Capability, chunk_size: usize) -> Result<()> {
 
 fn object_write_chunk_size(
     size: u64,
-    max_parts: NonZeroU64,
+    max_parts: u64,
     write: Capability,
     chunk_size: usize,
 ) -> Result<usize> {
-    let part_size = (chunk_size as u64).max(size.div_ceil(max_parts.get()));
+    let part_size = (chunk_size as u64).max(size.div_ceil(max_parts));
     if let Some(max_size) = write.write_total_max_size
         && size > max_size as u64
     {
@@ -172,6 +170,22 @@ fn object_write_chunk_size(
 }
 
 pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
+    validate_limit(
+        "limits.max_queued_objects",
+        config.limits.max_queued_objects,
+    )?;
+    validate_limit(
+        "limits.max_ongoing_http_requests",
+        config.limits.max_ongoing_http_requests,
+    )?;
+    validate_limit("limits.list_concurrency", config.limits.list_concurrency)?;
+    if let Some(copy_concurrency) = config.limits.copy_concurrency {
+        validate_limit("limits.copy_concurrency", copy_concurrency)?;
+    }
+    validate_limit("limits.write_concurrency", config.limits.write_concurrency)?;
+    if config.limits.max_parts == 0 {
+        return Err(Error::InvalidConfig("limits.max_parts"));
+    }
     if config.chunk_size == 0 {
         return Err(Error::InvalidConfig("chunk_size"));
     }
@@ -213,7 +227,7 @@ mod tests {
     #[test]
     fn sizes_large_parts_with_the_default_limit() {
         let chunk = 8 * 1024 * 1024;
-        let max_parts = TransferLimits::default().max_parts();
+        let max_parts = TransferLimits::default().max_parts;
         let capability = Capability {
             write_multi_max_size: Some(64 * 1024 * 1024),
             ..Capability::default()
@@ -241,11 +255,20 @@ mod tests {
             path: "object".into(),
             metadata: MetadataBuilder::file(10).build(),
         };
-        let limits = TransferLimits::default();
-        assert!(limits.with_max_parts(0).is_err());
+        let zero_parts = TransferConfig {
+            limits: TransferLimits {
+                max_parts: 0,
+                ..TransferLimits::default()
+            },
+            ..TransferConfig::default()
+        };
+        assert!(super::validate_config(&zero_parts).is_err());
         let config = TransferConfig {
             chunk_size: 2,
-            limits: limits.with_max_parts(3).unwrap(),
+            limits: TransferLimits {
+                max_parts: 3,
+                ..TransferLimits::default()
+            },
             ..TransferConfig::default()
         };
         assert_eq!(
@@ -257,7 +280,7 @@ mod tests {
     #[test]
     fn still_rejects_objects_beyond_destination_limits() {
         let chunk = 8 * 1024 * 1024;
-        let max_parts = TransferLimits::default().max_parts();
+        let max_parts = TransferLimits::default().max_parts;
         let capability = Capability {
             write_multi_max_size: Some(chunk),
             ..Capability::default()

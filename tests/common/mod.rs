@@ -43,7 +43,14 @@ impl TestBucket {
             OperationContext::new().with_http_transport(HttpTransporter::new(self.clone())),
         )
         .layer(HttpConcurrencyLimitLayer::new(1).unwrap());
-        BucketProducer::new(source, TransferLimits::new(queue_size, 1).unwrap())
+        BucketProducer::new(
+            source,
+            TransferLimits {
+                max_queued_objects: queue_size,
+                max_ongoing_http_requests: 1,
+                ..TransferLimits::default()
+            },
+        )
     }
 
     pub(super) fn request_count(&self) -> usize {

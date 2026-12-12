@@ -204,12 +204,12 @@ Each group implements `Default`; override only the groups and fields you need:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `limits.max_queued_objects()` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
-| `limits.max_ongoing_http_requests()` | 64 | Shared HTTP request limit across both operators in one engine |
-| `limits.list_concurrency()` | 128 | Maximum simultaneous non-recursive directory-list tasks |
+| `limits.max_queued_objects` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
+| `limits.max_ongoing_http_requests` | 64 | Shared HTTP request limit across both operators in one engine |
+| `limits.list_concurrency` | 128 | Maximum simultaneous non-recursive directory-list tasks |
 | `chunk_size` | 8 MiB | Read chunk size and base write chunk size in bytes |
-| `limits.max_parts()` | 10,000 | Maximum number of write parts per object |
-| `limits.write_concurrency()` | 1 | Maximum concurrent writes per object |
+| `limits.max_parts` | 10,000 | Maximum number of write parts per object |
+| `limits.write_concurrency` | 1 | Maximum concurrent writes per object |
 | `read.concurrency` | 1 | Maximum simultaneous chunk reads per object |
 | `read.prefetch` | 0 | Extra completed chunks OpenDAL may buffer during concurrent reads |
 | `timeout.operation` | 30 seconds | Timeout for each operation attempt, such as stat or opening a reader/writer |
@@ -218,7 +218,7 @@ Each group implements `Default`; override only the groups and fields you need:
 | `retry.delay` | 500 milliseconds | Initial exponential backoff interval and upper bound on added jitter |
 | `retry.max_delay` | 15 seconds | Maximum exponential backoff interval before jitter |
 
-Set queue capacity and HTTP concurrency with `TransferLimits::new(queue_capacity, http_concurrency)`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
+Set queue capacity, HTTP concurrency, and other limits directly on `TransferLimits`. Limits must be positive. Durations must be positive and representable as deadlines; `retry.max_delay` must be at least `retry.delay`.
 
 Pass OpenDAL operators without `RetryLayer` or `TimeoutLayer` to
 `TransferEngine` and `copy_object`. The library installs its own layers, with
@@ -243,7 +243,12 @@ Tune directory-task concurrency independently of the file queue and HTTP limit:
 ```rust
 use storage_transfer_lib::TransferLimits;
 
-let limits = TransferLimits::new(1024, 64)?.with_list_concurrency(8)?;
+let limits = TransferLimits {
+    max_queued_objects: 1024,
+    max_ongoing_http_requests: 64,
+    list_concurrency: 8,
+    ..TransferLimits::default()
+};
 ```
 
 For an object-store source (S3, GCS, Azure Blob, etc.) with many small prefixes, `config.listing.mode = ListingMode::Flat`
@@ -268,7 +273,7 @@ listing error, cancels outstanding directory tasks.
 Set `chunk_size` in bytes. It must be positive and within the destination’s
 streaming write limits (5 MiB to 5 GiB for S3). The engine increases write
 part sizes as needed to stay within the configured part count. Set a custom
-count with `TransferLimits::with_max_parts` using a value supported by the
+count with `limits.max_parts` using a value supported by the
 destination. Reads use the configured chunk size.
 
 The engine installs OpenDAL timeout and retry layers on both operators. HTTP capacity is held through the response body and released before retry backoff. An exponential backoff with random jitter spreads retries from concurrent workers. Worker count is derived as `min(http_concurrency, 32)`. Multiple engine instances have separate limits.
@@ -294,10 +299,10 @@ The reader uses one ordered stream across the object, so pending chunk reads can
 continue while the destination writes earlier chunks. `read.concurrency` must be
 positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
 concurrent reads (`read.concurrency > 1`). Source reads and destination writes
-still share `limits.max_ongoing_http_requests()`; per-object read concurrency
-cannot bypass that limit. Use `limits.with_copy_concurrency(128)?` to tune
+still share `limits.max_ongoing_http_requests`; per-object read concurrency
+cannot bypass that limit. Set `limits.copy_concurrency = Some(128)` to tune
 simultaneous object-copy workers (defaults to `max_ongoing_http_requests.min(64)`,
-capped by `max_ongoing_http_requests`) and `limits.with_write_concurrency(2)?` to
+capped by `max_ongoing_http_requests`) and `limits.write_concurrency = 2` to
 allow two parts to upload concurrently per object. Memory use grows with the
 number of active objects, `chunk_size`, and `read.concurrency + read.prefetch`,
 plus buffers held by the copy and writer.

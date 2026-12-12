@@ -46,10 +46,12 @@ async fn lists_all_pages_with_queue_backpressure() {
 
 #[tokio::test]
 async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
-    let limits = TransferLimits::new(1, 2)
-        .unwrap()
-        .with_list_concurrency(2)
-        .unwrap();
+    let limits = TransferLimits {
+        max_queued_objects: 1,
+        max_ongoing_http_requests: 2,
+        list_concurrency: 2,
+        ..TransferLimits::default()
+    };
     let (producer, mut queue) = BucketProducer::new(DirectoryBucket::source(true), limits);
     let (result, mut paths) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(producer.run(), async {
@@ -69,7 +71,11 @@ async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
 
 #[tokio::test]
 async fn lists_s3_objects_without_a_delimiter_when_enabled() {
-    let limits = TransferLimits::new(1, 2).unwrap();
+    let limits = TransferLimits {
+        max_queued_objects: 1,
+        max_ongoing_http_requests: 2,
+        ..TransferLimits::default()
+    };
     let (producer, mut queue) = BucketProducer::with_mode(
         DirectoryBucket::flat_source(),
         limits,
@@ -92,10 +98,12 @@ async fn lists_s3_objects_without_a_delimiter_when_enabled() {
 
 #[tokio::test]
 async fn prefers_newly_discovered_directories() {
-    let limits = TransferLimits::new(1, 2)
-        .unwrap()
-        .with_list_concurrency(1)
-        .unwrap();
+    let limits = TransferLimits {
+        max_queued_objects: 1,
+        max_ongoing_http_requests: 2,
+        list_concurrency: 1,
+        ..TransferLimits::default()
+    };
     let (producer, mut queue) = BucketProducer::new(DirectoryBucket::source(false), limits);
     let (result, paths) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(producer.run(), async {
