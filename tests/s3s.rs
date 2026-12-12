@@ -46,7 +46,7 @@ async fn transfer(source: Operator, destination: Operator) {
     // s3s-fs returns nested objects directly even when given a delimiter.
     // Exercise hierarchical S3 listing separately with the paged transport fixture.
     if source.info().scheme() == "s3" {
-        config.limits = config.limits.with_flat_s3_listing();
+        config.listing.mode = storage_transfer_lib::ListingMode::Flat;
     }
     let mut engine = TransferEngine::new(source, destination, config).unwrap();
     let summary = tokio::time::timeout(Duration::from_secs(30), engine.run())

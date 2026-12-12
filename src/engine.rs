@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use opendal::Operator;
@@ -8,11 +8,11 @@ use tokio::task::JoinSet;
 #[cfg(feature = "s3-multipart-resume")]
 use crate::S3MultipartResume;
 use crate::copy::ObjectCopier;
-use crate::existing::{DestinationDirCache, ExistingLookup, ExistingPolicy};
+use crate::existing::{DestinationDirCache, ExistingLookup};
 use crate::lister::{DirectoryLister, LocalFsLister, ManifestLister, OpenDalLister};
 use crate::report::Report;
 use crate::stats::StatsRun;
-use crate::validation::{validate_config, validate_existing_policy, validate_transfer};
+use crate::validation::{validate_config, validate_transfer};
 use crate::worker::CopyWorker;
 use crate::{
     BucketProducer, Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferConfig,
@@ -20,66 +20,32 @@ use crate::{
 };
 
 pub struct TransferEngine {
-    source: Source,
+    source: Operator,
     destination: Operator,
     config: TransferConfig,
     http_limit: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
-    tolerate_errors: bool,
-    skip_links: bool,
+    report_path: Option<PathBuf>,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
 
-enum Source {
-    OpenDal(Operator),
-    Local(Operator),
-}
-
-impl Source {
-    fn operator(&self) -> &Operator {
-        match self {
-            Self::OpenDal(operator) | Self::Local(operator) => operator,
-        }
-    }
-}
-
 impl TransferEngine {
-    /// Creates an engine that lists the source through the supplied OpenDAL operator.
+    /// Creates an engine that transfers objects from `source` to `destination`
+    /// under `config`.
     ///
-    /// Pass operators without their own retry or timeout layers. Set those
-    /// policies through `config`.
+    /// Local filesystem (`fs`) sources automatically use symlink/hard-link
+    /// aware listing governed by [`TransferConfig::listing`]. Pass operators
+    /// without their own retry or timeout layers; set those policies through
+    /// `config`.
     ///
     /// # Errors
     ///
     /// Returns an error if the configuration or operator capabilities are invalid.
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
-        Self::from_source(Source::OpenDal(source), destination, config)
-    }
-
-    /// Creates an engine for a source built with OpenDAL's `services::Fs`.
-    /// By default, the local lister skips symbolic links and hard-linked files;
-    /// call [`Self::with_skip_links`] with `false` to follow symbolic links
-    /// within the source root and copy hard-linked files.
-    ///
-    /// Pass operators without their own retry or timeout layers. Set those
-    /// policies through `config`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the configuration or operator capabilities are invalid.
-    pub fn new_local(
-        source: Operator,
-        destination: Operator,
-        config: TransferConfig,
-    ) -> Result<Self> {
-        Self::from_source(Source::Local(source), destination, config)
-    }
-
-    fn from_source(source: Source, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
-        validate_transfer(source.operator(), &destination, &config)?;
+        validate_transfer(&source, &destination, &config)?;
         let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests())?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
@@ -90,54 +56,16 @@ impl TransferEngine {
             http_limit,
             progress,
             stats,
-            tolerate_errors: false,
-            skip_links: true,
+            report_path: None,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
     }
 
-    /// Continue after `PermissionDenied` or `NotFound` for individual
-    /// link resolutions or object copies. This option is off by default.
-    /// Skipped entries are recorded when reporting is enabled.
-    /// Other errors, including directory enumeration and report failures,
-    /// still stop the run.
-    pub fn with_tolerate_errors(mut self, tolerate_errors: bool) -> Self {
-        self.tolerate_errors = tolerate_errors;
+    /// Write a per-object JSONL audit report to `path` during transfer runs.
+    pub fn with_report(mut self, path: impl Into<PathBuf>) -> Self {
+        self.report_path = Some(path.into());
         self
-    }
-
-    /// Skip symbolic links and hard-linked files (`nlink > 1` on Unix) when
-    /// listing a local filesystem source via [`Self::new_local`]. This option
-    /// is enabled by default.
-    ///
-    /// When disabled, symbolic links within the source root are followed and
-    /// hard-linked files are copied.
-    pub fn with_skip_links(mut self, skip_links: bool) -> Self {
-        self.skip_links = skip_links;
-        self
-    }
-
-    /// Configure how existing destination objects are handled.
-    /// Defaults to [`ExistingPolicy::Skip`] with [`ExistingLookup::Stat`].
-    ///
-    /// # Errors
-    /// Returns an error if the destination lacks capabilities required by `policy`.
-    pub fn with_existing_policy(mut self, policy: ExistingPolicy) -> Result<Self> {
-        validate_existing_policy(self.destination.info().capability(), policy)?;
-        self.config.existing_policy = policy;
-        Ok(self)
-    }
-
-    /// Verify existing destination object metadata instead of blindly skipping
-    /// existing destination objects. Shorthand for
-    /// [`Self::with_existing_policy`] with
-    /// `ExistingPolicy::Verify(ExistingLookup::Stat)`.
-    ///
-    /// # Errors
-    /// The destination must support stat and create-only writes.
-    pub fn with_verify_existing(self) -> Result<Self> {
-        self.with_existing_policy(ExistingPolicy::Verify(ExistingLookup::Stat))
     }
 
     /// Enable restart-safe multipart for large objects on an S3 destination.
@@ -161,39 +89,29 @@ impl TransferEngine {
         self.stats.subscribe()
     }
 
+    /// List the source backend and copy all discovered file objects.
     // A mutable borrow allows one transfer at a time per engine.
     pub async fn run(&mut self) -> Result<TransferProgress> {
-        self.run_inner(None, None).await
+        self.execute(None).await
     }
 
     /// Copy the supplied file tasks without listing the source backend.
     /// Paths must be unique and relative to the transfer roots.
     pub async fn run_tasks(&mut self, tasks: Vec<ObjectTask>) -> Result<TransferProgress> {
-        self.run_inner(None, Some(ManifestLister(tasks))).await
+        self.execute(Some(ManifestLister(tasks))).await
     }
 
-    pub async fn run_with_report(&mut self, path: &Path) -> Result<TransferProgress> {
-        self.run_reporting(path, None).await
-    }
-
-    /// Copy an explicit manifest and write the usual per-object audit report.
-    pub async fn run_tasks_with_report(
-        &mut self,
-        tasks: Vec<ObjectTask>,
-        path: &Path,
-    ) -> Result<TransferProgress> {
-        self.run_reporting(path, Some(ManifestLister(tasks))).await
-    }
-
-    async fn run_reporting(
-        &mut self,
-        path: &Path,
-        manifest: Option<ManifestLister>,
-    ) -> Result<TransferProgress> {
-        let report = Report::create(path).await?;
-        let result = self.run_inner(Some(report.clone()), manifest).await;
+    async fn execute(&mut self, manifest: Option<ManifestLister>) -> Result<TransferProgress> {
+        let report = match &self.report_path {
+            Some(path) => Some(Report::create(path).await?),
+            None => None,
+        };
+        let result = self.run_inner(report.clone(), manifest).await;
         let progress = *self.progress.borrow();
-        let reported = report.finished(progress, &result).await;
+        let reported = match &report {
+            Some(report) => report.finished(progress, &result).await,
+            None => Ok(()),
+        };
         let progress = result?;
         reported?;
         Ok(progress)
@@ -225,24 +143,24 @@ impl TransferEngine {
         };
         let source = self
             .config
-            .apply_policies(self.source.operator().clone().layer(source_layer));
+            .apply_policies(self.source.clone().layer(source_layer));
         let destination = self
             .config
             .apply_policies(self.destination.clone().layer(layer.clone()));
-        let lister: Box<dyn DirectoryLister> = match (manifest, &self.source) {
-            (Some(manifest), _) => Box::new(manifest),
-            (None, Source::Local(_)) => {
-                Box::new(LocalFsLister::new(&source, &self.config, self.skip_links))
-            }
-            (None, Source::OpenDal(_)) => {
-                Box::new(OpenDalLister::new(source.clone(), self.config.limits))
-            }
+        let lister: Box<dyn DirectoryLister> = match manifest {
+            Some(manifest) => Box::new(manifest),
+            None if self.source.info().scheme() == "fs" => Box::new(LocalFsLister::new(
+                &source,
+                &self.config,
+                self.config.listing.skip_links,
+            )),
+            None => Box::new(OpenDalLister::new(source.clone(), self.config.listing.mode)),
         };
         let (producer, queue) = BucketProducer::with_lister(lister, self.config.limits);
         let producer = producer
             .with_progress(self.progress.clone())
             .with_stats(stats.clone())
-            .with_error_tolerance(self.tolerate_errors, report.clone());
+            .with_error_tolerance(self.config.tolerate_errors, report.clone());
         let mut tasks = JoinSet::new();
         let producer = tasks.spawn(producer.run());
         let queue = Arc::new(Mutex::new(queue));
@@ -263,7 +181,7 @@ impl TransferEngine {
             progress: self.progress.clone(),
             stats: stats.clone(),
             report,
-            tolerate_errors: self.tolerate_errors,
+            tolerate_errors: self.config.tolerate_errors,
             dest_cache,
             copier,
         };

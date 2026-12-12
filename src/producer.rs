@@ -9,7 +9,7 @@ use crate::lister::{DirectoryLister, OpenDalLister};
 use crate::report::Report;
 use crate::stats::Stats;
 use crate::validation::{validate_child, validate_descendant};
-use crate::{Error, ObjectTask, Result, TransferLimits, TransferProgress};
+use crate::{Error, ListingMode, ObjectTask, Result, TransferLimits, TransferProgress};
 
 pub struct BucketProducer {
     lister: Box<dyn DirectoryLister>,
@@ -30,7 +30,15 @@ struct PendingDirectories {
 
 impl BucketProducer {
     pub fn new(source: Operator, limits: TransferLimits) -> (Self, mpsc::Receiver<ObjectTask>) {
-        Self::with_lister(Box::new(OpenDalLister::new(source, limits)), limits)
+        Self::with_mode(source, limits, ListingMode::default())
+    }
+
+    pub fn with_mode(
+        source: Operator,
+        limits: TransferLimits,
+        mode: ListingMode,
+    ) -> (Self, mpsc::Receiver<ObjectTask>) {
+        Self::with_lister(Box::new(OpenDalLister::new(source, mode)), limits)
     }
 
     pub(crate) fn with_lister(

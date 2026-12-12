@@ -252,6 +252,7 @@ impl Fixture {
         }
         let config = TransferConfig {
             chunk_size: PART,
+            existing_policy: policy,
             ..TransferConfig::default()
         };
         let task = ObjectTask {
@@ -259,8 +260,6 @@ impl Fixture {
             metadata: MetadataBuilder::file(SIZE as u64).build(),
         };
         TransferEngine::new(source, destination, config)
-            .unwrap()
-            .with_existing_policy(policy)
             .unwrap()
             .with_s3_multipart_resume(resume)
             .unwrap()

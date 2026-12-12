@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use opendal::{Operator, services::Fs};
-use storage_transfer_lib::{Error, TransferConfig, TransferEngine};
+use storage_transfer_lib::{
+    Error, ExistingLookup, ExistingPolicy, ListingConfig, TransferConfig, TransferEngine,
+};
 
 fn local(root: &Path) -> Operator {
     Operator::new(Fs::default().root(root.to_str().unwrap())).unwrap()
@@ -22,13 +24,14 @@ async fn recursively_copies_local_folders_and_reports_absolute_paths() {
     }
     source.create_dir("empty-directory/").await.unwrap();
     let report = directory.path().join("report.jsonl");
-    let mut engine = TransferEngine::new_local(
+    let mut engine = TransferEngine::new(
         source.clone(),
         destination.clone(),
         TransferConfig::default(),
     )
-    .unwrap();
-    engine.run_with_report(&report).await.unwrap();
+    .unwrap()
+    .with_report(&report);
+    engine.run().await.unwrap();
     for (path, data) in &files {
         assert_eq!(
             tokio::fs::read(directory.path().join("output").join(path))
@@ -83,8 +86,7 @@ async fn local_transfer_skips_symlinks_and_hardlinks_by_default() {
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
 
-    let mut engine =
-        TransferEngine::new_local(source, destination, TransferConfig::default()).unwrap();
+    let mut engine = TransferEngine::new(source, destination, TransferConfig::default()).unwrap();
     assert_eq!(engine.run().await.unwrap().copied_objects, 2);
     assert_eq!(
         tokio::fs::read(output.join("regular.txt")).await.unwrap(),
@@ -132,9 +134,14 @@ async fn local_transfer_follows_links_within_its_root_when_skip_links_disabled()
     tokio::fs::write(&outside, "external").await.unwrap();
     symlink(&outside, input.join("external")).unwrap();
 
-    let mut engine = TransferEngine::new_local(source, destination, TransferConfig::default())
-        .unwrap()
-        .with_skip_links(false);
+    let config = TransferConfig {
+        listing: ListingConfig {
+            skip_links: false,
+            ..ListingConfig::default()
+        },
+        ..TransferConfig::default()
+    };
+    let mut engine = TransferEngine::new(source, destination, config).unwrap();
     assert_eq!(engine.run().await.unwrap().copied_objects, 4);
     for path in [
         "checkpoints/shard",
@@ -159,8 +166,7 @@ async fn local_collisions_are_create_only_for_empty_and_nonempty_files() {
         source.write("file", vec![0x5a; size]).await.unwrap();
         destination.write("file", "original").await.unwrap();
         let mut engine =
-            TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
-                .unwrap();
+            TransferEngine::new(source, destination.clone(), TransferConfig::default()).unwrap();
         assert_eq!(engine.run().await.unwrap().copied_objects, 0);
         assert_eq!(
             destination.read("file").await.unwrap().to_bytes().as_ref(),
@@ -178,12 +184,14 @@ async fn resume_skips_existing_files_without_etags() {
     source.write("missing", "new").await.unwrap();
     destination.write("exists", "original").await.unwrap();
     let report = directory.path().join("resume.jsonl");
-    let mut engine =
-        TransferEngine::new_local(source, destination.clone(), TransferConfig::default())
-            .unwrap()
-            .with_verify_existing()
-            .unwrap();
-    let progress = engine.run_with_report(&report).await.unwrap();
+    let config = TransferConfig {
+        existing_policy: ExistingPolicy::Verify(ExistingLookup::Stat),
+        ..TransferConfig::default()
+    };
+    let mut engine = TransferEngine::new(source, destination.clone(), config)
+        .unwrap()
+        .with_report(&report);
+    let progress = engine.run().await.unwrap();
     assert_eq!(progress.copied_objects, 1);
     assert_eq!(progress.copied_bytes, 3);
     assert_eq!(
@@ -205,13 +213,14 @@ async fn tolerates_and_reports_dangling_links_only_when_enabled() {
     let source = local(&input);
     let destination = local(&directory.path().join("output"));
     symlink("missing", input.join("dangling")).unwrap();
-    let mut engine = TransferEngine::new_local(
-        source.clone(),
-        destination.clone(),
-        TransferConfig::default(),
-    )
-    .unwrap()
-    .with_skip_links(false);
+    let mut config = TransferConfig {
+        listing: ListingConfig {
+            skip_links: false,
+            ..ListingConfig::default()
+        },
+        ..TransferConfig::default()
+    };
+    let mut engine = TransferEngine::new(source.clone(), destination.clone(), config).unwrap();
     assert!(matches!(
         engine.run().await,
         Err(Error::Storage(error)) if error.kind() == opendal::ErrorKind::NotFound
@@ -219,8 +228,11 @@ async fn tolerates_and_reports_dangling_links_only_when_enabled() {
     source.write("good", "checkpoint").await.unwrap();
 
     let report = directory.path().join("report.jsonl");
-    let mut engine = engine.with_tolerate_errors(true);
-    let progress = engine.run_with_report(&report).await.unwrap();
+    config.tolerate_errors = true;
+    let mut engine = TransferEngine::new(source, destination.clone(), config)
+        .unwrap()
+        .with_report(&report);
+    let progress = engine.run().await.unwrap();
     assert_eq!(progress.copied_objects, 1);
     assert_eq!(
         destination.read("good").await.unwrap().to_bytes().as_ref(),
@@ -293,11 +305,14 @@ async fn tolerates_unix_socket_entries_when_error_tolerance_is_enabled() {
     let mut tolerant = TransferEngine::new(
         local(source.path()),
         local(tolerant_dest.path()),
-        TransferConfig::default(),
+        TransferConfig {
+            tolerate_errors: true,
+            ..TransferConfig::default()
+        },
     )
     .unwrap()
-    .with_tolerate_errors(true);
-    tolerant.run_with_report(&report_path).await.unwrap();
+    .with_report(&report_path);
+    tolerant.run().await.unwrap();
 
     assert_eq!(
         tokio::fs::read(tolerant_dest.path().join("regular.txt"))

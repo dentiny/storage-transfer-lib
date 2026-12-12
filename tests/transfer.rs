@@ -68,11 +68,15 @@ async fn copies_an_explicit_manifest_without_listing_the_source() {
 #[tokio::test]
 async fn reports_failed_and_copied_manifest_objects_without_listing() {
     let bucket = TestBucket::new(&[17, 18], Fault::Copy);
-    let mut engine = bucket
-        .engine(TransferLimits::new(1, 1).unwrap())
-        .with_tolerate_errors(true);
     let directory = tempfile::tempdir().unwrap();
     let report = directory.path().join("report.jsonl");
+    let mut engine = bucket
+        .engine_with_config(TransferConfig {
+            limits: TransferLimits::new(1, 1).unwrap(),
+            tolerate_errors: true,
+            ..TransferConfig::default()
+        })
+        .with_report(&report);
     let tasks = [17, 18]
         .into_iter()
         .enumerate()
@@ -81,14 +85,7 @@ async fn reports_failed_and_copied_manifest_objects_without_listing() {
             metadata: MetadataBuilder::file(size).build(),
         })
         .collect();
-    assert_eq!(
-        engine
-            .run_tasks_with_report(tasks, &report)
-            .await
-            .unwrap()
-            .copied_bytes,
-        18
-    );
+    assert_eq!(engine.run_tasks(tasks).await.unwrap().copied_bytes, 18);
     let content = tokio::fs::read_to_string(report).await.unwrap();
     let records: Vec<serde_json::Value> = content
         .lines()
@@ -267,9 +264,11 @@ async fn existing_destination_is_not_overwritten() {
         // The mock tracks one multipart upload per object. Give the engine
         // its own fixture so it starts with a fresh upload and the same collision.
         let bucket = TestBucket::new(&[size], Fault::ExistingDestination);
-        let mut engine = bucket
-            .engine(TransferLimits::new(1, 1).unwrap())
-            .with_tolerate_errors(true);
+        let mut engine = bucket.engine_with_config(TransferConfig {
+            limits: TransferLimits::new(1, 1).unwrap(),
+            tolerate_errors: true,
+            ..TransferConfig::default()
+        });
         assert_eq!(engine.run().await.unwrap().copied_objects, 0);
         bucket.assert_destination_unchanged();
         bucket.assert_source_requests(&[(0, 0)]);
@@ -278,12 +277,15 @@ async fn existing_destination_is_not_overwritten() {
 
 #[tokio::test]
 async fn resume_accepts_an_object_created_after_the_destination_check() {
+    use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
+
     for size in [17, BUFFER_SIZE + 13] {
         let bucket = TestBucket::new(&[size], Fault::ConcurrentDestination);
-        let mut engine = bucket
-            .engine(TransferLimits::new(1, 1).unwrap())
-            .with_verify_existing()
-            .unwrap();
+        let mut engine = bucket.engine_with_config(TransferConfig {
+            limits: TransferLimits::new(1, 1).unwrap(),
+            existing_policy: ExistingPolicy::Verify(ExistingLookup::Stat),
+            ..TransferConfig::default()
+        });
         assert_eq!(engine.run().await.unwrap().copied_objects, 0);
         bucket.assert_destination_unchanged();
     }
@@ -291,15 +293,20 @@ async fn resume_accepts_an_object_created_after_the_destination_check() {
 
 #[tokio::test]
 async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
+    use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
+
     for resume in [false, true] {
         let limits = TransferLimits::new(2, 1).unwrap();
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], Fault::None);
-        let engine = bucket.engine(limits);
-        let mut engine = if resume {
-            engine.with_verify_existing().unwrap()
-        } else {
-            engine
-        };
+        let mut engine = bucket.engine_with_config(TransferConfig {
+            limits,
+            existing_policy: if resume {
+                ExistingPolicy::Verify(ExistingLookup::Stat)
+            } else {
+                ExistingPolicy::default()
+            },
+            ..TransferConfig::default()
+        });
         let summary = engine.run().await.unwrap();
         assert_eq!(summary.copied_objects, 3);
         assert_eq!(summary.read_bytes, (BUFFER_SIZE + 30) as u64);
@@ -308,10 +315,11 @@ async fn nonempty_s3_objects_use_payload_get_metadata_by_default() {
     }
 
     let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
-    let mut engine = bucket
-        .engine(TransferLimits::new(2, 1).unwrap())
-        .with_verify_existing()
-        .unwrap();
+    let mut engine = bucket.engine_with_config(TransferConfig {
+        limits: TransferLimits::new(2, 1).unwrap(),
+        existing_policy: ExistingPolicy::Verify(ExistingLookup::Stat),
+        ..TransferConfig::default()
+    });
     assert_eq!(engine.run().await.unwrap().copied_objects, 0);
     bucket.assert_destination_unchanged();
     bucket.assert_source_requests(&[(1, 0)]);
@@ -322,10 +330,11 @@ async fn default_skips_existing_without_source_stat_or_metadata_verification() {
     use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
 
     let bucket = TestBucket::new(&[17], Fault::ExistingDestination);
-    let mut engine = bucket
-        .engine(TransferLimits::new(2, 1).unwrap())
-        .with_existing_policy(ExistingPolicy::Skip(ExistingLookup::Stat))
-        .unwrap();
+    let mut engine = bucket.engine_with_config(TransferConfig {
+        limits: TransferLimits::new(2, 1).unwrap(),
+        existing_policy: ExistingPolicy::Skip(ExistingLookup::Stat),
+        ..TransferConfig::default()
+    });
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 0);
     assert_eq!(summary.copied_bytes, 0);
@@ -345,6 +354,11 @@ async fn existing_policy_overwrite_and_list_lookup() {
     use storage_transfer_lib::{ExistingLookup, ExistingPolicy};
 
     let sizes = vec![17; 50];
+    let config = |existing_policy| TransferConfig {
+        limits: TransferLimits::new(8, 8).unwrap(),
+        existing_policy,
+        ..TransferConfig::default()
+    };
 
     // Default (Skip(Stat)) uses per-object destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
@@ -355,10 +369,7 @@ async fn existing_policy_overwrite_and_list_lookup() {
 
     // Overwrite skips all destination checks (0 LISTs, 0 HEADs) and overwrites directly.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
-    let mut engine = bucket
-        .engine(TransferLimits::new(8, 8).unwrap())
-        .with_existing_policy(ExistingPolicy::Overwrite)
-        .unwrap();
+    let mut engine = bucket.engine_with_config(config(ExistingPolicy::Overwrite));
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 50);
     bucket.assert_completed(8);
@@ -366,10 +377,7 @@ async fn existing_policy_overwrite_and_list_lookup() {
 
     // Skip(List) with existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
-    let mut engine = bucket
-        .engine(TransferLimits::new(8, 8).unwrap())
-        .with_existing_policy(ExistingPolicy::Skip(ExistingLookup::List))
-        .unwrap();
+    let mut engine = bucket.engine_with_config(config(ExistingPolicy::Skip(ExistingLookup::List)));
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.listed_objects, 50);
     assert_eq!(summary.copied_objects, 0);
@@ -378,10 +386,7 @@ async fn existing_policy_overwrite_and_list_lookup() {
 
     // Skip(List) with new objects: 1 destination ListObjectsV2, 0 destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::None);
-    let mut engine = bucket
-        .engine(TransferLimits::new(8, 8).unwrap())
-        .with_existing_policy(ExistingPolicy::Skip(ExistingLookup::List))
-        .unwrap();
+    let mut engine = bucket.engine_with_config(config(ExistingPolicy::Skip(ExistingLookup::List)));
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.copied_objects, 50);
     bucket.assert_completed(8);
@@ -389,10 +394,8 @@ async fn existing_policy_overwrite_and_list_lookup() {
 
     // Verify(List) with matching existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
-    let mut engine = bucket
-        .engine(TransferLimits::new(8, 8).unwrap())
-        .with_existing_policy(ExistingPolicy::Verify(ExistingLookup::List))
-        .unwrap();
+    let mut engine =
+        bucket.engine_with_config(config(ExistingPolicy::Verify(ExistingLookup::List)));
     let summary = engine.run().await.unwrap();
     assert_eq!(summary.listed_objects, 50);
     assert_eq!(summary.copied_objects, 0);
@@ -428,9 +431,11 @@ async fn transfers_bucket_with_shared_http_limit() {
 async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
     for fault in [Fault::Listing, Fault::Copy, Fault::Panic] {
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], fault);
-        let mut engine = bucket
-            .engine(TransferLimits::new(1, 2).unwrap())
-            .with_tolerate_errors(matches!(fault, Fault::Listing));
+        let mut engine = bucket.engine_with_config(TransferConfig {
+            limits: TransferLimits::new(1, 2).unwrap(),
+            tolerate_errors: matches!(fault, Fault::Listing),
+            ..TransferConfig::default()
+        });
         let error = engine.run().await.unwrap_err();
         match fault {
             Fault::Panic => assert!(matches!(error, Error::Task(error) if error.is_panic())),
@@ -446,9 +451,11 @@ async fn propagates_listing_worker_and_panic_failures_after_stopping_tasks() {
 #[tokio::test]
 async fn tolerates_permission_denied_on_one_object_and_copies_the_rest() {
     let bucket = TestBucket::new(&[17, 18], Fault::Copy);
-    let mut engine = bucket
-        .engine(TransferLimits::new(1, 1).unwrap())
-        .with_tolerate_errors(true);
+    let mut engine = bucket.engine_with_config(TransferConfig {
+        limits: TransferLimits::new(1, 1).unwrap(),
+        tolerate_errors: true,
+        ..TransferConfig::default()
+    });
     let progress = engine.run().await.unwrap();
     assert_eq!(progress.copied_objects, 1);
     assert_eq!(progress.copied_bytes, 18);
@@ -510,8 +517,10 @@ async fn reports_completed_and_incomplete_objects() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("report.jsonl");
         let bucket = TestBucket::new(&[17], fault);
-        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
-        let result = engine.run_with_report(&path).await;
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 1).unwrap())
+            .with_report(&path);
+        let result = engine.run().await;
         match fault {
             Fault::None => assert_eq!(result.unwrap().copied_objects, 1),
             Fault::UnavailableDestination => {
@@ -538,10 +547,7 @@ async fn reports_completed_and_incomplete_objects() {
             records[1]["progress"]["copied_objects"],
             u64::from(expected == "copied")
         );
-        assert!(matches!(
-            engine.run_with_report(&path).await,
-            Err(Error::Report(_))
-        ));
+        assert!(matches!(engine.run().await, Err(Error::Report(_))));
         assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), report);
     }
 }
@@ -555,16 +561,15 @@ async fn copies_relative_paths_between_directory_roots_and_reports_full_keys() {
     ] {
         let bucket = TestBucket::new(&[0, 17, BUFFER_SIZE + 13], Fault::None)
             .with_prefixes(source, destination);
-        let mut engine = bucket.engine(TransferLimits::new(1, 1).unwrap());
         let directory = tempfile::tempdir().unwrap();
         let report = directory.path().join("report.jsonl");
-        let summary = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            engine.run_with_report(&report),
-        )
-        .await
-        .expect("directory copy deadlocked")
-        .unwrap();
+        let mut engine = bucket
+            .engine(TransferLimits::new(1, 1).unwrap())
+            .with_report(&report);
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run())
+            .await
+            .expect("directory copy deadlocked")
+            .unwrap();
         assert_eq!(summary.copied_objects, 3);
         bucket.assert_completed(1);
         let source = opendal::raw::normalize_root(source)
