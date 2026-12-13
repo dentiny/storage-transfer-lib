@@ -19,6 +19,12 @@ use crate::{
     TransferProgress, TransferStats,
 };
 
+enum OutputObserver {
+    None,
+    Jsonl(PathBuf),
+    Custom(Arc<dyn TransferObserver>),
+}
+
 pub struct TransferEngine {
     source: Operator,
     destination: Operator,
@@ -26,8 +32,7 @@ pub struct TransferEngine {
     http_limit: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
-    report_path: Option<PathBuf>,
-    observer: Option<Arc<dyn TransferObserver>>,
+    output: OutputObserver,
     #[cfg(feature = "s3-multipart-resume")]
     multipart: Option<S3MultipartResume>,
 }
@@ -57,8 +62,7 @@ impl TransferEngine {
             http_limit,
             progress,
             stats,
-            report_path: None,
-            observer: None,
+            output: OutputObserver::None,
             #[cfg(feature = "s3-multipart-resume")]
             multipart: None,
         })
@@ -67,16 +71,14 @@ impl TransferEngine {
     /// Write a per-object JSONL audit report to `path` during transfer runs.
     /// Replaces any previously configured observer.
     pub fn with_report(mut self, path: impl Into<PathBuf>) -> Self {
-        self.report_path = Some(path.into());
-        self.observer = None;
+        self.output = OutputObserver::Jsonl(path.into());
         self
     }
 
     /// Attach a custom [`TransferObserver`] to receive per-object, entry-error,
     /// and run-completion events. Replaces any previously configured report.
     pub fn with_observer(mut self, observer: impl TransferObserver + 'static) -> Self {
-        self.observer = Some(Arc::new(observer));
-        self.report_path = None;
+        self.output = OutputObserver::Custom(Arc::new(observer));
         self
     }
 
@@ -114,11 +116,12 @@ impl TransferEngine {
     }
 
     async fn execute(&mut self, manifest: Option<ManifestLister>) -> Result<TransferProgress> {
-        let observer: Option<Arc<dyn TransferObserver>> = match &self.report_path {
-            Some(path) => Some(Arc::new(
+        let observer: Option<Arc<dyn TransferObserver>> = match &self.output {
+            OutputObserver::None => None,
+            OutputObserver::Jsonl(path) => Some(Arc::new(
                 Report::create(path, &self.source, &self.destination).await?,
             )),
-            None => self.observer.clone(),
+            OutputObserver::Custom(observer) => Some(observer.clone()),
         };
         let result = self.run_inner(observer.clone(), manifest).await;
         let progress = *self.progress.borrow();

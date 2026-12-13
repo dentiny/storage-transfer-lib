@@ -8,10 +8,9 @@ use aws_sdk_s3::{
 };
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use opendal::{Buffer, Metadata, Operator};
-use tokio::sync::watch;
 
 use crate::{
-    Error, HttpConcurrencyLimitLayer, ObjectTask, Result, TransferProgress,
+    Error, HttpConcurrencyLimitLayer, ObjectTask, Result,
     copy::{CopyContext, CopyOutcome, ObjectCopier},
     existing::{ExistingPolicy, ensure_file, lookup_existing, verify_metadata},
 };
@@ -100,8 +99,8 @@ impl S3MultipartResume {
             source,
             destination,
             config,
-            progress,
             dest_cache,
+            ..
         } = *ctx;
         crate::validation::validate_copy(source, destination, task, config)?;
         let size = task.metadata.content_length();
@@ -177,17 +176,7 @@ impl S3MultipartResume {
         };
 
         upload
-            .upload_missing(
-                &session,
-                source,
-                &task.path,
-                &metadata,
-                &mut completed,
-                config.read.concurrency,
-                config.read.prefetch,
-                config.limits.effective_write_concurrency(),
-                progress,
-            )
+            .upload_missing(ctx, &session, &task.path, &metadata, &mut completed)
             .await?;
         upload
             .complete(&session, completed, config.existing_policy.is_create_only())
@@ -376,24 +365,21 @@ impl Upload<'_> {
         Ok(Some((session, parts)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn upload_missing(
         &self,
+        ctx: &CopyContext<'_>,
         session: &Session,
-        source: &Operator,
         path: &str,
         metadata: &Metadata,
         completed: &mut BTreeMap<i32, String>,
-        read_concurrency: usize,
-        read_prefetch: usize,
-        write_concurrency: usize,
-        progress: Option<&watch::Sender<TransferProgress>>,
     ) -> Result<()> {
         let mut pending = (1..=session.count())
             .filter(|n| !completed.contains_key(n))
             .collect::<Vec<_>>()
             .into_iter();
-        let read_limit = read_concurrency.max(1);
+        let read_limit = ctx.config.read.concurrency.max(1);
+        let read_prefetch = ctx.config.read.prefetch;
+        let write_concurrency = ctx.config.limits.effective_write_concurrency();
         let mut reads = FuturesUnordered::new();
         let mut writes = FuturesUnordered::new();
         let mut ready: VecDeque<(i32, Buffer)> = VecDeque::new();
@@ -409,7 +395,7 @@ impl Upload<'_> {
             write_concurrency,
         ) && let Some(number) = pending.next()
         {
-            reads.push(self.read_part(session, source, path, metadata, number, progress));
+            reads.push(self.read_part(ctx, session, path, metadata, number));
         }
 
         // Drain in-flight writes on failure without aborting the multipart upload
@@ -461,7 +447,7 @@ impl Upload<'_> {
                     write_concurrency,
                 ) && let Some(number) = pending.next()
                 {
-                    reads.push(self.read_part(session, source, path, metadata, number, progress));
+                    reads.push(self.read_part(ctx, session, path, metadata, number));
                 }
             }
         }
@@ -473,17 +459,16 @@ impl Upload<'_> {
 
     async fn read_part(
         &self,
+        ctx: &CopyContext<'_>,
         session: &Session,
-        source: &Operator,
         path: &str,
         metadata: &Metadata,
         number: i32,
-        progress: Option<&watch::Sender<TransferProgress>>,
     ) -> Result<(i32, Buffer)> {
         let range = session.range(number);
         let length = range.end - range.start;
-        let mut read = source.read_with(path).range(range);
-        let cap = source.info().capability();
+        let mut read = ctx.source.read_with(path).range(range);
+        let cap = ctx.source.info().capability();
         if cap.read_with_version
             && let Some(version) = metadata.version().filter(|s| *s != "null")
         {
@@ -498,7 +483,7 @@ impl Upload<'_> {
         if buffer.len() as u64 != length {
             return Err(failure("source returned a short part"));
         }
-        if let Some(progress) = progress {
+        if let Some(progress) = ctx.progress {
             progress.send_modify(|p| p.read_bytes += length);
         }
         Ok((number, buffer))

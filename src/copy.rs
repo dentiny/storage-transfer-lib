@@ -70,18 +70,25 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
     } = *ctx;
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
-    if let Some(lookup) = config.existing_policy.lookup()
-        && let Some(target) = lookup_existing(destination, &task.path, lookup, dest_cache).await?
-    {
-        match config.existing_policy {
-            ExistingPolicy::Skip(_) => ensure_file(&task.path, &target)?,
-            ExistingPolicy::Verify(_) => {
+    match config.existing_policy {
+        ExistingPolicy::Overwrite => {}
+        ExistingPolicy::Skip(lookup) => {
+            if let Some(target) =
+                lookup_existing(destination, &task.path, lookup, dest_cache).await?
+            {
+                ensure_file(&task.path, &target)?;
+                return Ok(CopyOutcome::SkippedExisting);
+            }
+        }
+        ExistingPolicy::Verify(lookup) => {
+            if let Some(target) =
+                lookup_existing(destination, &task.path, lookup, dest_cache).await?
+            {
                 let metadata = source.stat(&task.path).await?;
                 verify_metadata(&task.path, &metadata, &target)?;
+                return Ok(CopyOutcome::SkippedExisting);
             }
-            ExistingPolicy::Overwrite => unreachable!(),
         }
-        return Ok(CopyOutcome::SkippedExisting);
     }
     let pipeline = size > config.chunk_size as u64;
     // When pipelining multi-chunk objects, split the caller's prefetch budget
@@ -135,16 +142,8 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
         )
     };
     let write_result = if pipeline && first.is_some() {
-        let (tx, rx) = mpsc::channel(channel_capacity);
-        let reader_task = tokio::spawn(async move {
-            while let Some(item) = stream.next().await {
-                if tx.send(item).await.is_err() {
-                    break;
-                }
-            }
-        });
-        let _guard = AbortOnDrop(reader_task);
-        let data = stream::iter(first.map(Ok)).chain(ChannelStream(rx));
+        let data =
+            stream::iter(first.map(Ok)).chain(PrefetchStream::spawn(stream, channel_capacity));
         write_object(destination, task, write, data, progress).await
     } else {
         let data = stream::iter(first.map(Ok)).chain(stream);
@@ -221,24 +220,39 @@ async fn abort(writer: &mut Writer, original: Error) -> Result<()> {
     Err(original)
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+struct PrefetchStream<T> {
+    rx: mpsc::Receiver<T>,
+    task: JoinHandle<()>,
+}
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+impl<T: Send + 'static> PrefetchStream<T> {
+    fn spawn(mut source: impl Stream<Item = T> + Send + Unpin + 'static, capacity: usize) -> Self {
+        let (tx, rx) = mpsc::channel(capacity);
+        let task = tokio::spawn(async move {
+            while let Some(item) = source.next().await {
+                if tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self { rx, task }
     }
 }
 
-struct ChannelStream<T>(mpsc::Receiver<T>);
+impl<T> Drop for PrefetchStream<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
-impl<T> Stream for ChannelStream<T> {
+impl<T> Stream for PrefetchStream<T> {
     type Item = T;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        self.rx.poll_recv(cx)
     }
 }
 
