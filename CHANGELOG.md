@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.4.0
+
+- **Breaking**: Unify `TransferConfig` and `TransferLimits` as plain public structs validated in `validate_config`, simplifying the `TransferEngine` surface (`TransferEngine::new(source, destination, config)`). (#61, #62, #63)
+- **Breaking**: Split `TransferLimits::max_ongoing_http_requests` into independent `read_http_concurrency` and `write_http_concurrency` budgets so slow source reads and fast destination writes do not contend on a shared FIFO semaphore. (#67)
+- Decouple reporting via the `TransferObserver` trait (`TransferEngine::with_observer`). (#64, #65)
+- Add opt-in batch `ListObjectsV2` destination cache (`ExistingLookup::List`) and `ExistingPolicy::Overwrite` / `ExistingPolicy::CreateOnly`, plus a single-chunk small-file fast path in `copy_object`. (#60, #69)
+- Stream OpenDAL `Buffer` zero-copy into `aws-sdk-s3` `UploadPart` via a retryable `http_body::Body` adapter, eliminating per-part heap allocation and `memcpy`. (#66)
+- Expose `HttpTransportConfig::build_s3_http_client()` and `s3_http_client(reqwest::Client)` so `S3MultipartResume` shares the same tuned HTTP/1.1 connection pool and DNS resolver as OpenDAL operators. (#68)
+
 ## 0.3.18
 
 - Add public `ExistingPolicy` enum (`Skip` [default], `Verify`) in `TransferConfig::existing_policy` and `TransferEngine::with_existing_policy()`. By default, existing destination objects are skipped without fetching source metadata (`source.stat`) or verifying size/ETag/modification time while keeping create-only writes. (#58, #59)
