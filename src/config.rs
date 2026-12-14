@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 use crate::{Error, ExistingPolicy, Result};
 
 const DEFAULT_MAX_QUEUED_OBJECTS: usize = 1024;
-const DEFAULT_MAX_ONGOING_HTTP_REQUESTS: usize = 64;
+const DEFAULT_HTTP_CONCURRENCY: usize = 64;
 pub(crate) const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
 pub(crate) const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_MAX_RETRIES: usize = 8;
@@ -24,17 +24,18 @@ const DEFAULT_MAX_PARTS: u64 = 10_000;
 pub struct TransferLimits {
     /// Maximum waiting object descriptors in the copy queue (`1024` by default).
     pub max_queued_objects: usize,
-    /// Shared HTTP request budget across source and destination (`64` by default).
-    pub max_ongoing_http_requests: usize,
+    /// Maximum simultaneous HTTP requests to the source backend (`64` by default).
+    pub read_http_concurrency: usize,
+    /// Maximum simultaneous HTTP requests to the destination backend (`64` by default).
+    pub write_http_concurrency: usize,
     /// Maximum simultaneous directory-list tasks (`128` by default).
-    /// HTTP listing requests still share the engine's HTTP concurrency limit.
+    /// HTTP listing requests still respect `read_http_concurrency`.
     pub list_concurrency: usize,
     /// Maximum simultaneous object-copy worker tasks.
-    /// Defaults to `None`, which uses `max_ongoing_http_requests.min(64)`.
-    /// Values above `max_ongoing_http_requests` are capped at runtime.
+    /// Defaults to `None`, which uses `64` capped by `max(read_http_concurrency, write_http_concurrency)`.
     pub copy_concurrency: Option<usize>,
     /// Maximum concurrent writes per object (`1` by default).
-    /// Values above `max_ongoing_http_requests` are capped at runtime.
+    /// Values above `write_http_concurrency` are capped at runtime.
     pub write_concurrency: usize,
     /// Maximum number of write parts per object (`10,000` by default).
     pub max_parts: u64,
@@ -48,11 +49,11 @@ impl TransferLimits {
     pub(crate) fn effective_copy_concurrency(self) -> usize {
         self.copy_concurrency
             .unwrap_or(DEFAULT_COPY_CONCURRENCY)
-            .min(self.max_ongoing_http_requests)
+            .min(self.read_http_concurrency.max(self.write_http_concurrency))
     }
 
     pub(crate) fn effective_write_concurrency(self) -> usize {
-        self.write_concurrency.min(self.max_ongoing_http_requests)
+        self.write_concurrency.min(self.write_http_concurrency)
     }
 }
 
@@ -66,7 +67,8 @@ impl Default for TransferLimits {
     fn default() -> Self {
         Self {
             max_queued_objects: DEFAULT_MAX_QUEUED_OBJECTS,
-            max_ongoing_http_requests: DEFAULT_MAX_ONGOING_HTTP_REQUESTS,
+            read_http_concurrency: DEFAULT_HTTP_CONCURRENCY,
+            write_http_concurrency: DEFAULT_HTTP_CONCURRENCY,
             list_concurrency: DEFAULT_LIST_CONCURRENCY,
             copy_concurrency: None,
             write_concurrency: 1,

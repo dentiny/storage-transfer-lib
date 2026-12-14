@@ -53,17 +53,8 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         validate_transfer(&source, &destination, &config)?;
-        let (source_http, dest_http) = match split_http_budget(&config) {
-            Some((src, dst)) => (
-                HttpConcurrencyLimitLayer::new(src)?,
-                HttpConcurrencyLimitLayer::new(dst)?,
-            ),
-            None => {
-                let shared =
-                    HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
-                (shared.clone(), shared)
-            }
-        };
+        let source_http = HttpConcurrencyLimitLayer::new(config.limits.read_http_concurrency)?;
+        let dest_http = HttpConcurrencyLimitLayer::new(config.limits.write_http_concurrency)?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
@@ -224,51 +215,5 @@ impl TransferEngine {
             return Err(error);
         }
         Ok(*self.progress.borrow())
-    }
-}
-
-/// Split `max_ongoing_http_requests` into independent source (read) and
-/// destination (write) budgets so slow source reads cannot block fast
-/// destination writes in a shared FIFO semaphore. Returns `None` for small
-/// budgets (`< 4`) where both sides share the single semaphore.
-fn split_http_budget(config: &TransferConfig) -> Option<(usize, usize)> {
-    let total = config.limits.max_ongoing_http_requests;
-    if total < 4 {
-        return None;
-    }
-    let write_demand = config
-        .limits
-        .effective_copy_concurrency()
-        .saturating_mul(config.limits.effective_write_concurrency());
-    let dest = write_demand.min(total / 2).max(1);
-    Some((total - dest, dest))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_http_budget;
-    use crate::{TransferConfig, TransferLimits};
-
-    #[test]
-    fn splits_http_budget_between_source_and_destination() {
-        let mut cfg = TransferConfig::default();
-        cfg.limits.max_ongoing_http_requests = 2;
-        assert_eq!(split_http_budget(&cfg), None);
-
-        cfg.limits = TransferLimits {
-            max_ongoing_http_requests: 64,
-            copy_concurrency: Some(1),
-            write_concurrency: 1,
-            ..TransferLimits::default()
-        };
-        assert_eq!(split_http_budget(&cfg), Some((63, 1)));
-
-        cfg.limits = TransferLimits {
-            max_ongoing_http_requests: 256,
-            copy_concurrency: Some(32),
-            write_concurrency: 8,
-            ..TransferLimits::default()
-        };
-        assert_eq!(split_http_budget(&cfg), Some((128, 128)));
     }
 }

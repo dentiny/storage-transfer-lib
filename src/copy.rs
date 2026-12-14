@@ -47,9 +47,10 @@ pub async fn copy_object(
     config: &TransferConfig,
 ) -> Result<()> {
     validate_config(config)?;
-    let layer = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
-    let source = config.apply_policies(source.clone().layer(layer.clone()));
-    let destination = config.apply_policies(destination.clone().layer(layer));
+    let source_http = HttpConcurrencyLimitLayer::new(config.limits.read_http_concurrency)?;
+    let dest_http = HttpConcurrencyLimitLayer::new(config.limits.write_http_concurrency)?;
+    let source = config.apply_policies(source.clone().layer(source_http));
+    let destination = config.apply_policies(destination.clone().layer(dest_http));
     let ctx = CopyContext {
         source: &source,
         destination: &destination,

@@ -11,10 +11,11 @@ use storage_transfer_lib::{
     TransferProgress, copy_object,
 };
 
-fn limits(max_queued_objects: usize, max_ongoing_http_requests: usize) -> TransferLimits {
+fn limits(max_queued_objects: usize, http_concurrency: usize) -> TransferLimits {
     TransferLimits {
         max_queued_objects,
-        max_ongoing_http_requests,
+        read_http_concurrency: http_concurrency,
+        write_http_concurrency: http_concurrency,
         ..TransferLimits::default()
     }
 }
@@ -673,7 +674,8 @@ async fn high_copy_concurrency_and_write_headroom_respect_shared_http_limit() {
     let bucket = TestBucket::new(&sizes, Fault::None);
     let limits = TransferLimits {
         max_queued_objects: 128,
-        max_ongoing_http_requests: 64,
+        read_http_concurrency: 32,
+        write_http_concurrency: 64,
         copy_concurrency: Some(64),
         write_concurrency: 4,
         ..TransferLimits::default()
