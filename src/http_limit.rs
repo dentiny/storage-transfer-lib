@@ -8,160 +8,16 @@ use http::header::RETRY_AFTER;
 use http::{HeaderValue, Request, Response, StatusCode};
 use opendal::raw::{Layer, Servicer};
 use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext};
-use tokio::sync::Notify;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, sleep_until};
 
 use crate::Result;
 use crate::config::validate_limit;
 use crate::stats::{Activity, Stats};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Priority {
-    High,
-    Low,
-}
-
-#[derive(Debug, Default)]
-struct BudgetState {
-    in_flight: usize,
-    low_in_flight: usize,
-    high_waiters: usize,
-    low_waiters: usize,
-}
-
-#[derive(Debug)]
-struct HttpBudget {
-    max_total: usize,
-    max_low: usize,
-    state: Mutex<BudgetState>,
-    high_notify: Notify,
-    low_notify: Notify,
-}
-
-pub(crate) struct HttpPermit {
-    budget: Arc<HttpBudget>,
-    priority: Priority,
-}
-
-impl Drop for HttpPermit {
-    fn drop(&mut self) {
-        let mut state = self.budget.state.lock().expect("http budget lock poisoned");
-        state.in_flight -= 1;
-        if self.priority == Priority::Low {
-            state.low_in_flight -= 1;
-        }
-        self.budget.wake_locked(&state);
-    }
-}
-
-impl HttpBudget {
-    fn new(max_total: usize, max_low: usize) -> Self {
-        Self {
-            max_total,
-            max_low: max_low.clamp(1, max_total),
-            state: Mutex::new(BudgetState::default()),
-            high_notify: Notify::new(),
-            low_notify: Notify::new(),
-        }
-    }
-
-    fn try_acquire_locked(&self, state: &mut BudgetState, priority: Priority) -> bool {
-        if state.in_flight >= self.max_total {
-            return false;
-        }
-        match priority {
-            Priority::High => {
-                state.in_flight += 1;
-                true
-            }
-            Priority::Low => {
-                if state.low_in_flight >= self.max_low || state.high_waiters > 0 {
-                    return false;
-                }
-                state.in_flight += 1;
-                state.low_in_flight += 1;
-                true
-            }
-        }
-    }
-
-    fn wake_locked(&self, state: &BudgetState) {
-        if state.in_flight >= self.max_total {
-            return;
-        }
-        if state.high_waiters > 0 {
-            self.high_notify.notify_one();
-        } else if state.low_waiters > 0 && state.low_in_flight < self.max_low {
-            self.low_notify.notify_one();
-        }
-    }
-
-    async fn acquire(self: &Arc<Self>, priority: Priority) -> HttpPermit {
-        struct WaitGuard<'a> {
-            budget: &'a HttpBudget,
-            priority: Priority,
-            registered: bool,
-        }
-        impl Drop for WaitGuard<'_> {
-            fn drop(&mut self) {
-                if self.registered {
-                    let mut state = self.budget.state.lock().expect("http budget lock poisoned");
-                    match self.priority {
-                        Priority::High => state.high_waiters -= 1,
-                        Priority::Low => state.low_waiters -= 1,
-                    }
-                    self.budget.wake_locked(&state);
-                }
-            }
-        }
-
-        let notify = match priority {
-            Priority::High => &self.high_notify,
-            Priority::Low => &self.low_notify,
-        };
-        let mut guard = WaitGuard {
-            budget: self,
-            priority,
-            registered: false,
-        };
-
-        loop {
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            {
-                let mut state = self.state.lock().expect("http budget lock poisoned");
-                if self.try_acquire_locked(&mut state, priority) {
-                    if guard.registered {
-                        match priority {
-                            Priority::High => state.high_waiters -= 1,
-                            Priority::Low => state.low_waiters -= 1,
-                        }
-                        guard.registered = false;
-                    }
-                    self.wake_locked(&state);
-                    return HttpPermit {
-                        budget: Arc::clone(self),
-                        priority,
-                    };
-                }
-                if !guard.registered {
-                    match priority {
-                        Priority::High => state.high_waiters += 1,
-                        Priority::Low => state.low_waiters += 1,
-                    }
-                    guard.registered = true;
-                }
-                notified.as_mut().enable();
-            }
-            notified.await;
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct HttpConcurrencyLimitLayer {
-    budget: Arc<HttpBudget>,
-    priority: Priority,
+    budget: Arc<Semaphore>,
     stats: Option<Stats>,
 }
 
@@ -169,20 +25,7 @@ impl HttpConcurrencyLimitLayer {
     pub fn new(max_ongoing_http_requests: usize) -> Result<Self> {
         let limit = validate_limit("max_ongoing_http_requests", max_ongoing_http_requests)?.get();
         Ok(Self {
-            budget: Arc::new(HttpBudget::new(limit, limit)),
-            priority: Priority::High,
-            stats: None,
-        })
-    }
-
-    pub(crate) fn with_low_priority_cap(
-        max_ongoing_http_requests: usize,
-        max_low_priority_requests: usize,
-    ) -> Result<Self> {
-        let limit = validate_limit("max_ongoing_http_requests", max_ongoing_http_requests)?.get();
-        Ok(Self {
-            budget: Arc::new(HttpBudget::new(limit, max_low_priority_requests)),
-            priority: Priority::High,
+            budget: Arc::new(Semaphore::new(limit)),
             stats: None,
         })
     }
@@ -192,17 +35,13 @@ impl HttpConcurrencyLimitLayer {
         self
     }
 
-    /// Derive a low-priority layer sharing the same HTTP budget. Low-priority
-    /// requests yield to waiting high-priority requests and respect `max_low`.
-    pub(crate) fn low_priority(&self) -> Self {
-        let mut derived = self.clone();
-        derived.priority = Priority::Low;
-        derived
-    }
-
     #[cfg(feature = "s3-multipart-resume")]
-    pub(crate) async fn acquire(&self) -> (HttpPermit, Option<Activity>) {
-        let permit = self.budget.acquire(self.priority).await;
+    pub(crate) async fn acquire(&self) -> (tokio::sync::SemaphorePermit<'_>, Option<Activity>) {
+        let permit = self
+            .budget
+            .acquire()
+            .await
+            .expect("private semaphore is never closed");
         let activity = self
             .stats
             .as_ref()
@@ -214,7 +53,6 @@ impl HttpConcurrencyLimitLayer {
         HttpTransporter::new(LimitedTransport {
             inner,
             budget: self.budget.clone(),
-            priority: self.priority,
             stats: self.stats.clone(),
             retry_at: Mutex::new(None),
         })
@@ -229,16 +67,20 @@ impl Layer for HttpConcurrencyLimitLayer {
 
 struct LimitedTransport {
     inner: HttpTransporter,
-    budget: Arc<HttpBudget>,
-    priority: Priority,
+    budget: Arc<Semaphore>,
     stats: Option<Stats>,
     retry_at: Mutex<Option<Instant>>,
 }
 
 impl LimitedTransport {
-    async fn acquire_slot(&self) -> HttpPermit {
+    async fn acquire_slot(&self) -> OwnedSemaphorePermit {
         loop {
-            let permit = self.budget.acquire(self.priority).await;
+            let permit = self
+                .budget
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("private semaphore is never closed");
             let retry_at = *self.retry_at.lock().expect("retry-after lock poisoned");
             let Some(deadline) = retry_at.filter(|deadline| *deadline > Instant::now()) else {
                 return permit;
@@ -299,7 +141,7 @@ fn retry_after_delay(value: &HeaderValue, now: SystemTime) -> Option<Duration> {
 struct PermitStream<S> {
     inner: Option<S>,
     activity: Option<Activity>,
-    slot: Option<HttpPermit>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl<S> Stream for PermitStream<S>
@@ -325,8 +167,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use futures_util::poll;
-
     use super::*;
 
     #[test]
@@ -339,35 +179,5 @@ mod tests {
             Some(Duration::from_secs(4))
         );
         assert_eq!(retry_after_delay(&expired, now), Some(Duration::ZERO));
-    }
-
-    #[tokio::test]
-    async fn high_priority_preempts_low_priority_and_cancels_cleanly() {
-        // Total budget 2, low-priority cap 1 -> 1 slot always reserved for High.
-        let budget = Arc::new(HttpBudget::new(2, 1));
-        let low1 = budget.acquire(Priority::Low).await;
-
-        // Second Low is blocked by max_low=1, while High acquires immediately.
-        let mut low_waiter = Box::pin(budget.acquire(Priority::Low));
-        assert!(poll!(&mut low_waiter).is_pending());
-        let high1 = budget.acquire(Priority::High).await;
-
-        // Budget is now full (2/2); queue a High waiter *after* the Low waiter.
-        let mut high_waiter = Box::pin(budget.acquire(Priority::High));
-        assert!(poll!(&mut high_waiter).is_pending());
-
-        // Releasing low1 must wake High ahead of the earlier-queued Low waiter.
-        drop(low1);
-        let high2 = high_waiter.await;
-        assert!(poll!(&mut low_waiter).is_pending());
-
-        // Queue another High waiter and cancel it right after freeing a slot:
-        // Low must still wake without losing the permit.
-        let mut cancelled_high = Box::pin(budget.acquire(Priority::High));
-        assert!(poll!(&mut cancelled_high).is_pending());
-        drop(high1);
-        drop(cancelled_high);
-        let _low2 = low_waiter.await;
-        drop(high2);
     }
 }

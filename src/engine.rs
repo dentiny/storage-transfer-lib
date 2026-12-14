@@ -29,7 +29,8 @@ pub struct TransferEngine {
     source: Operator,
     destination: Operator,
     config: TransferConfig,
-    http_limit: HttpConcurrencyLimitLayer,
+    source_http: HttpConcurrencyLimitLayer,
+    dest_http: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
     output: OutputObserver,
@@ -52,26 +53,25 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         validate_transfer(&source, &destination, &config)?;
-        let total_http = config.limits.max_ongoing_http_requests;
-        let max_source_http = if total_http >= 4 {
-            let write_demand = config
-                .limits
-                .effective_copy_concurrency()
-                .saturating_mul(config.limits.effective_write_concurrency());
-            let write_reserve = write_demand.min(total_http / 4).max(1);
-            total_http - write_reserve
-        } else {
-            total_http
+        let (source_http, dest_http) = match split_http_budget(&config) {
+            Some((src, dst)) => (
+                HttpConcurrencyLimitLayer::new(src)?,
+                HttpConcurrencyLimitLayer::new(dst)?,
+            ),
+            None => {
+                let shared =
+                    HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
+                (shared.clone(), shared)
+            }
         };
-        let http_limit =
-            HttpConcurrencyLimitLayer::with_low_priority_cap(total_http, max_source_http)?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
             source,
             destination,
             config,
-            http_limit,
+            source_http,
+            dest_http,
             progress,
             stats,
             output: OutputObserver::None,
@@ -154,13 +154,14 @@ impl TransferEngine {
         self.progress.send_replace(TransferProgress::default());
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
-        let layer = self.http_limit.clone().with_stats(stats.clone());
+        let source_layer = self.source_http.clone().with_stats(stats.clone());
+        let dest_layer = self.dest_http.clone().with_stats(stats.clone());
         let source = self
             .config
-            .apply_policies(self.source.clone().layer(layer.low_priority()));
+            .apply_policies(self.source.clone().layer(source_layer));
         let destination = self
             .config
-            .apply_policies(self.destination.clone().layer(layer.clone()));
+            .apply_policies(self.destination.clone().layer(dest_layer.clone()));
         let lister: Box<dyn DirectoryLister> = match manifest {
             Some(manifest) => Box::new(manifest),
             None if self.source.info().scheme() == "fs" => Box::new(LocalFsLister::new(
@@ -184,7 +185,7 @@ impl TransferEngine {
         let copier: Option<Arc<dyn ObjectCopier>> = self
             .multipart
             .clone()
-            .map(|resume| Arc::new(resume.into_copier(layer)) as Arc<dyn ObjectCopier>);
+            .map(|resume| Arc::new(resume.into_copier(dest_layer)) as Arc<dyn ObjectCopier>);
         #[cfg(not(feature = "s3-multipart-resume"))]
         let copier: Option<Arc<dyn ObjectCopier>> = None;
         let worker = CopyWorker {
@@ -223,5 +224,51 @@ impl TransferEngine {
             return Err(error);
         }
         Ok(*self.progress.borrow())
+    }
+}
+
+/// Split `max_ongoing_http_requests` into independent source (read) and
+/// destination (write) budgets so slow source reads cannot block fast
+/// destination writes in a shared FIFO semaphore. Returns `None` for small
+/// budgets (`< 4`) where both sides share the single semaphore.
+fn split_http_budget(config: &TransferConfig) -> Option<(usize, usize)> {
+    let total = config.limits.max_ongoing_http_requests;
+    if total < 4 {
+        return None;
+    }
+    let write_demand = config
+        .limits
+        .effective_copy_concurrency()
+        .saturating_mul(config.limits.effective_write_concurrency());
+    let dest = write_demand.min(total / 2).max(1);
+    Some((total - dest, dest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_http_budget;
+    use crate::{TransferConfig, TransferLimits};
+
+    #[test]
+    fn splits_http_budget_between_source_and_destination() {
+        let mut cfg = TransferConfig::default();
+        cfg.limits.max_ongoing_http_requests = 2;
+        assert_eq!(split_http_budget(&cfg), None);
+
+        cfg.limits = TransferLimits {
+            max_ongoing_http_requests: 64,
+            copy_concurrency: Some(1),
+            write_concurrency: 1,
+            ..TransferLimits::default()
+        };
+        assert_eq!(split_http_budget(&cfg), Some((63, 1)));
+
+        cfg.limits = TransferLimits {
+            max_ongoing_http_requests: 256,
+            copy_concurrency: Some(32),
+            write_concurrency: 8,
+            ..TransferLimits::default()
+        };
+        assert_eq!(split_http_budget(&cfg), Some((128, 128)));
     }
 }
