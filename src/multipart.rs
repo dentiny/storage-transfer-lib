@@ -112,7 +112,7 @@ impl S3MultipartResume {
         crate::validation::validate_copy(source, destination, task, config)?;
         let size = task.metadata.content_length();
         let (metadata, existing) = match config.existing_policy {
-            ExistingPolicy::Overwrite => {
+            ExistingPolicy::Overwrite | ExistingPolicy::CreateOnly => {
                 (source.stat(&task.path).await.map_err(Error::from)?, None)
             }
             ExistingPolicy::Skip(lookup) => {
