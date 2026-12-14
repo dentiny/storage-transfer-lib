@@ -29,7 +29,8 @@ pub struct TransferEngine {
     source: Operator,
     destination: Operator,
     config: TransferConfig,
-    http_limit: HttpConcurrencyLimitLayer,
+    source_http: HttpConcurrencyLimitLayer,
+    dest_http: HttpConcurrencyLimitLayer,
     progress: watch::Sender<TransferProgress>,
     stats: watch::Sender<TransferStats>,
     output: OutputObserver,
@@ -52,14 +53,16 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         validate_transfer(&source, &destination, &config)?;
-        let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
+        let source_http = HttpConcurrencyLimitLayer::new(config.limits.read_http_concurrency)?;
+        let dest_http = HttpConcurrencyLimitLayer::new(config.limits.write_http_concurrency)?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
             source,
             destination,
             config,
-            http_limit,
+            source_http,
+            dest_http,
             progress,
             stats,
             output: OutputObserver::None,
@@ -142,28 +145,14 @@ impl TransferEngine {
         self.progress.send_replace(TransferProgress::default());
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
-        let layer = self.http_limit.clone().with_stats(stats.clone());
-        let total_http = self.config.limits.max_ongoing_http_requests;
-        // When the HTTP budget is large enough, reserve a slice of permits so
-        // fast destination writes are never starved in FIFO order behind slow
-        // WAN source reads, while still enforcing the single shared HTTP limit.
-        let source_layer = if total_http >= 4 {
-            let write_reserve = self
-                .config
-                .limits
-                .effective_write_concurrency()
-                .min(total_http / 4)
-                .max(1);
-            layer.with_side_cap(total_http - write_reserve)
-        } else {
-            layer.clone()
-        };
+        let source_layer = self.source_http.clone().with_stats(stats.clone());
+        let dest_layer = self.dest_http.clone().with_stats(stats.clone());
         let source = self
             .config
             .apply_policies(self.source.clone().layer(source_layer));
         let destination = self
             .config
-            .apply_policies(self.destination.clone().layer(layer.clone()));
+            .apply_policies(self.destination.clone().layer(dest_layer.clone()));
         let lister: Box<dyn DirectoryLister> = match manifest {
             Some(manifest) => Box::new(manifest),
             None if self.source.info().scheme() == "fs" => Box::new(LocalFsLister::new(
@@ -187,7 +176,7 @@ impl TransferEngine {
         let copier: Option<Arc<dyn ObjectCopier>> = self
             .multipart
             .clone()
-            .map(|resume| Arc::new(resume.into_copier(layer)) as Arc<dyn ObjectCopier>);
+            .map(|resume| Arc::new(resume.into_copier(dest_layer)) as Arc<dyn ObjectCopier>);
         #[cfg(not(feature = "s3-multipart-resume"))]
         let copier: Option<Arc<dyn ObjectCopier>> = None;
         let worker = CopyWorker {

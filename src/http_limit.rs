@@ -17,11 +17,7 @@ use crate::stats::{Activity, Stats};
 
 #[derive(Clone, Debug)]
 pub struct HttpConcurrencyLimitLayer {
-    /// Engine-wide HTTP concurrency budget shared across source and destination.
-    shared_budget: Arc<Semaphore>,
-    /// Optional tighter cap applied to one side (e.g. capping source reads below
-    /// `shared_budget` so destination writes always have reserved headroom).
-    side_cap: Option<Arc<Semaphore>>,
+    budget: Arc<Semaphore>,
     stats: Option<Stats>,
 }
 
@@ -29,8 +25,7 @@ impl HttpConcurrencyLimitLayer {
     pub fn new(max_ongoing_http_requests: usize) -> Result<Self> {
         let limit = validate_limit("max_ongoing_http_requests", max_ongoing_http_requests)?.get();
         Ok(Self {
-            shared_budget: Arc::new(Semaphore::new(limit)),
-            side_cap: None,
+            budget: Arc::new(Semaphore::new(limit)),
             stats: None,
         })
     }
@@ -40,18 +35,10 @@ impl HttpConcurrencyLimitLayer {
         self
     }
 
-    /// Derive a layer that shares `shared_budget` while capping this side to at
-    /// most `max_requests` concurrent requests.
-    pub(crate) fn with_side_cap(&self, max_requests: usize) -> Self {
-        let mut derived = self.clone();
-        derived.side_cap = Some(Arc::new(Semaphore::new(max_requests.max(1))));
-        derived
-    }
-
     #[cfg(feature = "s3-multipart-resume")]
     pub(crate) async fn acquire(&self) -> (tokio::sync::SemaphorePermit<'_>, Option<Activity>) {
         let permit = self
-            .shared_budget
+            .budget
             .acquire()
             .await
             .expect("private semaphore is never closed");
@@ -65,8 +52,7 @@ impl HttpConcurrencyLimitLayer {
     pub fn wrap(&self, inner: HttpTransporter) -> HttpTransporter {
         HttpTransporter::new(LimitedTransport {
             inner,
-            shared_budget: self.shared_budget.clone(),
-            side_cap: self.side_cap.clone(),
+            budget: self.budget.clone(),
             stats: self.stats.clone(),
             retry_at: Mutex::new(None),
         })
@@ -79,51 +65,28 @@ impl Layer for HttpConcurrencyLimitLayer {
     }
 }
 
-/// Admitted HTTP request slot holding a permit from the engine-wide budget and,
-/// when capped on one side, a permit from that side's sub-budget.
-struct HttpSlot {
-    _shared: OwnedSemaphorePermit,
-    _side: Option<OwnedSemaphorePermit>,
-}
-
 struct LimitedTransport {
     inner: HttpTransporter,
-    shared_budget: Arc<Semaphore>,
-    side_cap: Option<Arc<Semaphore>>,
+    budget: Arc<Semaphore>,
     stats: Option<Stats>,
     retry_at: Mutex<Option<Instant>>,
 }
 
 impl LimitedTransport {
-    async fn acquire_slot(&self) -> HttpSlot {
+    async fn acquire_slot(&self) -> OwnedSemaphorePermit {
         loop {
-            // Acquire the tighter side cap before the shared budget so a capped
-            // side never holds a shared slot while waiting on its own cap.
-            let side = match &self.side_cap {
-                Some(cap) => Some(
-                    cap.clone()
-                        .acquire_owned()
-                        .await
-                        .expect("private semaphore is never closed"),
-                ),
-                None => None,
-            };
-            let shared = self
-                .shared_budget
+            let permit = self
+                .budget
                 .clone()
                 .acquire_owned()
                 .await
                 .expect("private semaphore is never closed");
-            let slot = HttpSlot {
-                _shared: shared,
-                _side: side,
-            };
             let retry_at = *self.retry_at.lock().expect("retry-after lock poisoned");
             let Some(deadline) = retry_at.filter(|deadline| *deadline > Instant::now()) else {
-                return slot;
+                return permit;
             };
             // Do not occupy any HTTP slot while this client waits for Retry-After.
-            drop(slot);
+            drop(permit);
             sleep_until(deadline).await;
         }
     }
@@ -178,7 +141,7 @@ fn retry_after_delay(value: &HeaderValue, now: SystemTime) -> Option<Duration> {
 struct PermitStream<S> {
     inner: Option<S>,
     activity: Option<Activity>,
-    slot: Option<HttpSlot>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl<S> Stream for PermitStream<S>

@@ -175,8 +175,12 @@ pub(crate) fn validate_config(config: &TransferConfig) -> Result<()> {
         config.limits.max_queued_objects,
     )?;
     validate_limit(
-        "limits.max_ongoing_http_requests",
-        config.limits.max_ongoing_http_requests,
+        "limits.read_http_concurrency",
+        config.limits.read_http_concurrency,
+    )?;
+    validate_limit(
+        "limits.write_http_concurrency",
+        config.limits.write_http_concurrency,
     )?;
     validate_limit("limits.list_concurrency", config.limits.list_concurrency)?;
     if let Some(copy_concurrency) = config.limits.copy_concurrency {

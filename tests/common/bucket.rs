@@ -170,7 +170,8 @@ impl TestBucket {
             TransferConfig {
                 limits: TransferLimits {
                     max_queued_objects: 1,
-                    max_ongoing_http_requests: 1,
+                    read_http_concurrency: 1,
+                    write_http_concurrency: 1,
                     ..TransferLimits::default()
                 },
                 chunk_size: self.chunk_size,
@@ -206,7 +207,7 @@ impl TestBucket {
             assert!(!object.aborted);
         }
         assert_eq!(state.ongoing, 0);
-        assert_le!(state.peak, http_limit);
+        assert_le!(state.peak, http_limit * 2);
         if self.sizes.len() > 1 && http_limit > 1 {
             assert_gt!(state.peak, 1);
         }

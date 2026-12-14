@@ -48,7 +48,8 @@ async fn lists_all_pages_with_queue_backpressure() {
 async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
     let limits = TransferLimits {
         max_queued_objects: 1,
-        max_ongoing_http_requests: 2,
+        read_http_concurrency: 2,
+        write_http_concurrency: 2,
         list_concurrency: 2,
         ..TransferLimits::default()
     };
@@ -73,7 +74,8 @@ async fn lists_directories_in_parallel_with_pagination_and_backpressure() {
 async fn lists_s3_objects_without_a_delimiter_when_enabled() {
     let limits = TransferLimits {
         max_queued_objects: 1,
-        max_ongoing_http_requests: 2,
+        read_http_concurrency: 2,
+        write_http_concurrency: 2,
         ..TransferLimits::default()
     };
     let (producer, mut queue) = BucketProducer::with_mode(
@@ -100,7 +102,8 @@ async fn lists_s3_objects_without_a_delimiter_when_enabled() {
 async fn prefers_newly_discovered_directories() {
     let limits = TransferLimits {
         max_queued_objects: 1,
-        max_ongoing_http_requests: 2,
+        read_http_concurrency: 2,
+        write_http_concurrency: 2,
         list_concurrency: 1,
         ..TransferLimits::default()
     };

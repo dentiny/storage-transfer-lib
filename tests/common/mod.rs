@@ -47,7 +47,8 @@ impl TestBucket {
             source,
             TransferLimits {
                 max_queued_objects: queue_size,
-                max_ongoing_http_requests: 1,
+                read_http_concurrency: 1,
+                write_http_concurrency: 1,
                 ..TransferLimits::default()
             },
         )

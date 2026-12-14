@@ -205,7 +205,8 @@ Each group implements `Default`; override only the groups and fields you need:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `limits.max_queued_objects` | 1024 | Waiting object descriptors; excludes active copies and per-directory listing buffers |
-| `limits.max_ongoing_http_requests` | 64 | Shared HTTP request limit across both operators in one engine |
+| `limits.read_http_concurrency` | 64 | Maximum simultaneous HTTP requests to the source backend |
+| `limits.write_http_concurrency` | 64 | Maximum simultaneous HTTP requests to the destination backend |
 | `limits.list_concurrency` | 128 | Maximum simultaneous non-recursive directory-list tasks |
 | `chunk_size` | 8 MiB | Read chunk size and base write chunk size in bytes |
 | `limits.max_parts` | 10,000 | Maximum number of write parts per object |
@@ -245,7 +246,8 @@ use storage_transfer_lib::TransferLimits;
 
 let limits = TransferLimits {
     max_queued_objects: 1024,
-    max_ongoing_http_requests: 64,
+    read_http_concurrency: 64,
+    write_http_concurrency: 64,
     list_concurrency: 8,
     ..TransferLimits::default()
 };
@@ -299,11 +301,13 @@ The reader uses one ordered stream across the object, so pending chunk reads can
 continue while the destination writes earlier chunks. `read.concurrency` must be
 positive; `read.prefetch` may be zero. Extra prefetch buffering is useful with
 concurrent reads (`read.concurrency > 1`). Source reads and destination writes
-still share `limits.max_ongoing_http_requests`; per-object read concurrency
-cannot bypass that limit. Set `limits.copy_concurrency = Some(128)` to tune
-simultaneous object-copy workers (defaults to `max_ongoing_http_requests.min(64)`,
-capped by `max_ongoing_http_requests`) and `limits.write_concurrency = 2` to
-allow two parts to upload concurrently per object. Memory use grows with the
+use separate HTTP concurrency budgets (`limits.read_http_concurrency` and
+`limits.write_http_concurrency`), so slow source reads cannot block destination
+writes. Set `limits.copy_concurrency = Some(128)` to tune simultaneous
+object-copy workers (defaults to `64`, capped by
+`max(read_http_concurrency, write_http_concurrency)`) and
+`limits.write_concurrency = 2` to allow two parts to upload concurrently per
+object. Memory use grows with the
 number of active objects, `chunk_size`, and `read.concurrency + read.prefetch`,
 plus buffers held by the copy and writer.
 
@@ -365,7 +369,7 @@ let final_stats = *stats.borrow();
 | `copy_queue_size` | Files waiting for a copy worker, excluding active copies and listing buffers |
 | `active_listings` | Running directory tasks, including those blocked on the copy queue |
 | `active_copies` | File tasks in progress, including audit report writes |
-| `ongoing_http_requests` | Occupied shared HTTP slots, including unread response bodies |
+| `ongoing_http_requests` | Occupied HTTP slots across source and destination, including unread response bodies |
 | `listing_finished` | All source directories were listed successfully; copying may still be running |
 
 A persistently full copy queue suggests copying is slower than listing. An empty
