@@ -35,6 +35,10 @@ pub enum ExistingPolicy {
     /// Do not check whether destination objects already exist; write directly
     /// and overwrite any existing object at the destination path.
     Overwrite,
+    /// Write directly with create-only semantics (`If-None-Match: *`) without
+    /// a pre-flight `HEAD` or `ListObjectsV2` check. Existing destination
+    /// objects are left untouched and counted as skipped.
+    CreateOnly,
     /// Check whether the destination object already exists using the given
     /// lookup strategy and skip it without fetching source metadata or
     /// comparing size, ETag, or modification time. Writes remain create-only.
@@ -53,10 +57,10 @@ impl Default for ExistingPolicy {
 
 impl ExistingPolicy {
     /// Returns the destination lookup strategy when existing objects are
-    /// checked, or `None` for [`Self::Overwrite`].
+    /// checked, or `None` for [`Self::Overwrite`] and [`Self::CreateOnly`].
     pub fn lookup(self) -> Option<ExistingLookup> {
         match self {
-            Self::Overwrite => None,
+            Self::Overwrite | Self::CreateOnly => None,
             Self::Skip(lookup) | Self::Verify(lookup) => Some(lookup),
         }
     }

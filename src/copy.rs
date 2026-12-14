@@ -66,13 +66,13 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
         source,
         destination,
         config,
-        progress,
         dest_cache,
+        ..
     } = *ctx;
     let write_chunk_size = validate_copy(source, destination, task, config)?;
     let size = task.metadata.content_length();
     match config.existing_policy {
-        ExistingPolicy::Overwrite => {}
+        ExistingPolicy::Overwrite | ExistingPolicy::CreateOnly => {}
         ExistingPolicy::Skip(lookup) => {
             if let Some(target) =
                 lookup_existing(destination, &task.path, lookup, dest_cache).await?
@@ -91,19 +91,115 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
             }
         }
     }
-    let pipeline = size > config.chunk_size as u64;
-    // When pipelining multi-chunk objects, split the caller's prefetch budget
-    // between OpenDAL's ChunkedReader and the decoupled reader->writer channel
-    // so peak buffered chunks remain bounded while reads never stall on writes.
-    let (reader_prefetch, channel_capacity) = if pipeline {
-        if config.read.prefetch > 0 {
-            let channel = (config.read.prefetch / 2).max(1);
-            (config.read.prefetch - channel, channel)
-        } else {
-            (0, 1)
-        }
+    let (metadata, write_result) = if size <= config.chunk_size as u64 {
+        copy_single_chunk(ctx, task, size, write_chunk_size).await?
     } else {
-        (config.read.prefetch, 0)
+        copy_multi_chunk(ctx, task, size, write_chunk_size).await?
+    };
+    match write_result {
+        Ok(()) => Ok(CopyOutcome::Copied),
+        Err(Error::Storage(error))
+            if config.existing_policy.is_create_only()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
+                ) =>
+        {
+            if matches!(
+                config.existing_policy,
+                ExistingPolicy::CreateOnly | ExistingPolicy::Skip(_)
+            ) || verify_existing(destination, &task.path, &metadata).await?
+            {
+                Ok(CopyOutcome::SkippedExisting)
+            } else {
+                Err(error.into())
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn copy_single_chunk(
+    ctx: &CopyContext<'_>,
+    task: &ObjectTask,
+    size: u64,
+    write_chunk_size: usize,
+) -> Result<(Metadata, Result<()>)> {
+    let CopyContext {
+        source,
+        destination,
+        config,
+        progress,
+        ..
+    } = *ctx;
+    let (buffer, metadata) = if size == 0 {
+        (Buffer::new(), source.stat(&task.path).await?)
+    } else {
+        let reader = source
+            .reader_options(
+                &task.path,
+                ReaderOptions {
+                    chunk: Some(config.chunk_size),
+                    concurrent: 1,
+                    prefetch: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| error.with_context("transfer_phase", "open_source_reader"))?;
+        let buffer = reader
+            .read(0..size)
+            .await
+            .map_err(|error| error.with_context("transfer_phase", "read_source"))?;
+        let metadata = match reader.metadata() {
+            Some(metadata) => metadata.clone(),
+            None => source.stat(&task.path).await?,
+        };
+        (buffer, metadata)
+    };
+    validate_source_size(size, metadata.content_length(), !buffer.is_empty())?;
+    if let Some(progress) = progress {
+        progress.send_modify(|p| p.read_bytes += buffer.len() as u64);
+    }
+    let write = write_options(
+        &metadata,
+        destination.info().capability(),
+        write_chunk_size,
+        config.existing_policy.is_create_only(),
+    );
+    let write_result = destination
+        .write_options(&task.path, buffer, write)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            error
+                .with_context("transfer_phase", "write_destination")
+                .into()
+        });
+    Ok((metadata, write_result))
+}
+
+async fn copy_multi_chunk(
+    ctx: &CopyContext<'_>,
+    task: &ObjectTask,
+    size: u64,
+    write_chunk_size: usize,
+) -> Result<(Metadata, Result<()>)> {
+    let CopyContext {
+        source,
+        destination,
+        config,
+        progress,
+        ..
+    } = *ctx;
+    // Split the caller's prefetch budget between OpenDAL's ChunkedReader and
+    // the decoupled reader->writer channel so peak buffered chunks remain
+    // bounded while reads never stall on writes.
+    let (reader_prefetch, channel_capacity) = if config.read.prefetch > 0 {
+        let channel = (config.read.prefetch / 2).max(1);
+        (config.read.prefetch - channel, channel)
+    } else {
+        (0, 1)
     };
     let reader = source
         .reader_options(
@@ -117,8 +213,6 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
         )
         .await
         .map_err(|error| error.with_context("transfer_phase", "open_source_reader"))?;
-    // Keep the first buffer for the write. The reader reports metadata when
-    // the backend supplied it along with the data.
     let mut stream = reader
         .clone()
         .into_stream(0..size)
@@ -142,33 +236,9 @@ pub(crate) async fn copy_prepared(ctx: &CopyContext<'_>, task: &ObjectTask) -> R
             config.existing_policy.is_create_only(),
         )
     };
-    let write_result = if pipeline && first.is_some() {
-        let data =
-            stream::iter(first.map(Ok)).chain(PrefetchStream::spawn(stream, channel_capacity));
-        write_object(destination, task, write, data, progress).await
-    } else {
-        let data = stream::iter(first.map(Ok)).chain(stream);
-        write_object(destination, task, write, data, progress).await
-    };
-    match write_result {
-        Ok(()) => Ok(CopyOutcome::Copied),
-        Err(Error::Storage(error))
-            if config.existing_policy.is_create_only()
-                && matches!(
-                    error.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-                ) =>
-        {
-            if matches!(config.existing_policy, ExistingPolicy::Skip(_))
-                || verify_existing(destination, &task.path, &metadata).await?
-            {
-                Ok(CopyOutcome::SkippedExisting)
-            } else {
-                Err(error.into())
-            }
-        }
-        Err(error) => Err(error),
-    }
+    let data = stream::iter(first.map(Ok)).chain(PrefetchStream::spawn(stream, channel_capacity));
+    let write_result = write_object(destination, task, write, data, progress).await;
+    Ok((metadata, write_result))
 }
 
 async fn write_object(

@@ -401,6 +401,22 @@ async fn existing_policy_overwrite_and_list_lookup() {
     bucket.assert_completed(8);
     bucket.assert_destination_lookup_requests(1, 0);
 
+    // CreateOnly skips all destination pre-checks (0 LISTs, 0 HEADs) while
+    // keeping create-only semantics (If-None-Match: *).
+    let bucket = TestBucket::new(&sizes, Fault::None);
+    let mut engine = bucket.engine_with_config(config(ExistingPolicy::CreateOnly));
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 50);
+    bucket.assert_completed(8);
+    bucket.assert_destination_lookup_requests(0, 0);
+
+    let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
+    let mut engine = bucket.engine_with_config(config(ExistingPolicy::CreateOnly));
+    let summary = engine.run().await.unwrap();
+    assert_eq!(summary.copied_objects, 0);
+    bucket.assert_destination_unchanged();
+    bucket.assert_destination_lookup_requests(0, 0);
+
     // Verify(List) with matching existing objects: 1 destination ListObjectsV2, 0 destination HEADs.
     let bucket = TestBucket::new(&sizes, Fault::ExistingDestination);
     let mut engine =
