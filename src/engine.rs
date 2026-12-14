@@ -52,7 +52,19 @@ impl TransferEngine {
     pub fn new(source: Operator, destination: Operator, config: TransferConfig) -> Result<Self> {
         validate_config(&config)?;
         validate_transfer(&source, &destination, &config)?;
-        let http_limit = HttpConcurrencyLimitLayer::new(config.limits.max_ongoing_http_requests)?;
+        let total_http = config.limits.max_ongoing_http_requests;
+        let max_source_http = if total_http >= 4 {
+            let write_demand = config
+                .limits
+                .effective_copy_concurrency()
+                .saturating_mul(config.limits.effective_write_concurrency());
+            let write_reserve = write_demand.min(total_http / 4).max(1);
+            total_http - write_reserve
+        } else {
+            total_http
+        };
+        let http_limit =
+            HttpConcurrencyLimitLayer::with_low_priority_cap(total_http, max_source_http)?;
         let (progress, _) = watch::channel(TransferProgress::default());
         let (stats, _) = watch::channel(TransferStats::default());
         Ok(Self {
@@ -143,24 +155,9 @@ impl TransferEngine {
         let stats_run = StatsRun::new(self.stats.clone());
         let stats = stats_run.stats.clone();
         let layer = self.http_limit.clone().with_stats(stats.clone());
-        let total_http = self.config.limits.max_ongoing_http_requests;
-        // When the HTTP budget is large enough, reserve a slice of permits so
-        // fast destination writes are never starved in FIFO order behind slow
-        // WAN source reads, while still enforcing the single shared HTTP limit.
-        let source_layer = if total_http >= 4 {
-            let write_reserve = self
-                .config
-                .limits
-                .effective_write_concurrency()
-                .min(total_http / 4)
-                .max(1);
-            layer.with_side_cap(total_http - write_reserve)
-        } else {
-            layer.clone()
-        };
         let source = self
             .config
-            .apply_policies(self.source.clone().layer(source_layer));
+            .apply_policies(self.source.clone().layer(layer.low_priority()));
         let destination = self
             .config
             .apply_policies(self.destination.clone().layer(layer.clone()));
