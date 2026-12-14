@@ -21,8 +21,8 @@ use opendal::{
     services::{Fs, S3},
 };
 use storage_transfer_lib::{
-    ExistingLookup, ExistingPolicy, ObjectTask, Result as TransferResult, S3MultipartResume,
-    TransferConfig, TransferEngine, TransferProgress,
+    ExistingLookup, ExistingPolicy, HttpTransportConfig, ObjectTask, Result as TransferResult,
+    S3MultipartResume, TransferConfig, TransferEngine, TransferProgress,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -244,6 +244,11 @@ impl Fixture {
                 ))
                 .endpoint_url(&self.endpoint)
                 .force_path_style(true)
+                .http_client(
+                    HttpTransportConfig::default()
+                        .build_s3_http_client()
+                        .unwrap(),
+                )
                 .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
                 .retry_config(RetryConfig::disabled())
                 .build(),

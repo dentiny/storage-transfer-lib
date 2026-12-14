@@ -99,6 +99,66 @@ impl HttpTransportConfig {
             self.build_client()?,
         )))
     }
+
+    /// Build an `aws-sdk-s3` [`SharedHttpClient`](aws_sdk_s3::config::SharedHttpClient)
+    /// using these settings so [`crate::S3MultipartResume`] uses the same tuned
+    /// HTTP/1.1 connection pool and DNS resolver as OpenDAL operators.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] if `reqwest` fails to initialize the client.
+    #[cfg(feature = "s3-multipart-resume")]
+    pub fn build_s3_http_client(&self) -> Result<aws_sdk_s3::config::SharedHttpClient> {
+        Ok(s3_http_client(self.build_client()?))
+    }
+}
+
+/// Wrap a caller-built `reqwest::Client` as an `aws-sdk-s3`
+/// [`SharedHttpClient`](aws_sdk_s3::config::SharedHttpClient) so
+/// [`crate::S3MultipartResume`] can share the same tuned client and connection
+/// pool as OpenDAL operators.
+#[cfg(feature = "s3-multipart-resume")]
+pub fn s3_http_client(client: reqwest::Client) -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_sdk_s3::primitives::SdkBody;
+    use aws_smithy_runtime_api::client::{
+        http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn},
+        orchestrator::{HttpRequest, HttpResponse},
+        result::ConnectorError,
+    };
+
+    #[derive(Clone, Debug)]
+    struct ReqwestConnector(reqwest::Client);
+
+    impl HttpConnector for ReqwestConnector {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let client = self.0.clone();
+            HttpConnectorFuture::new(async move {
+                let (parts, body) = request
+                    .try_into_http1x()
+                    .map_err(|e| ConnectorError::other(e.into(), None))?
+                    .into_parts();
+                let req = client
+                    .request(parts.method, parts.uri.to_string())
+                    .headers(parts.headers)
+                    .body(reqwest::Body::wrap(body))
+                    .build()
+                    .map_err(|e| ConnectorError::other(e.into(), None))?;
+                let resp = client.execute(req).await.map_err(|e| {
+                    if e.is_timeout() {
+                        ConnectorError::timeout(e.into())
+                    } else {
+                        ConnectorError::io(e.into())
+                    }
+                })?;
+                let http_resp =
+                    http::Response::<reqwest::Body>::from(resp).map(SdkBody::from_body_1_x);
+                HttpResponse::try_from(http_resp).map_err(|e| ConnectorError::other(e.into(), None))
+            })
+        }
+    }
+
+    let connector = SharedHttpConnector::new(ReqwestConnector(client));
+    http_client_fn(move |_, _| connector.clone())
 }
 
 /// Attach a caller-built `reqwest::Client` as the HTTP transport of an OpenDAL [`Operator`].

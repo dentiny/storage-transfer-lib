@@ -28,4 +28,6 @@ pub use multipart::S3MultipartResume;
 pub use producer::BucketProducer;
 pub use report::{ObjectStatus, TransferObserver};
 pub use stats::{ObjectTask, TransferProgress, TransferStats};
+#[cfg(feature = "s3-multipart-resume")]
+pub use transport::s3_http_client;
 pub use transport::{HttpTransportConfig, with_http_transport, with_reqwest_client};
