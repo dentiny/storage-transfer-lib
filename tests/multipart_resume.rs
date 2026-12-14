@@ -106,6 +106,8 @@ async fn handle(
         }
         (Method::PUT, Some(id), Some(number)) => {
             assert_eq!(id.as_ref(), current_id);
+            let lens: Vec<_> = req.headers.get_all("content-length").iter().collect();
+            assert_eq!(lens, [&content.len().to_string()]);
             let n = number.parse().unwrap();
             s.writes.push(n);
             if n == 2 && !s.allow_second {

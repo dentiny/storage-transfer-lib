@@ -1,12 +1,19 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    convert::Infallible,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use aws_sdk_s3::{
     Client,
     error::{ProvideErrorMetadata, SdkError},
-    primitives::ByteStream,
+    primitives::{ByteStream, SdkBody},
     types::{CompletedMultipartUpload, CompletedPart},
 };
+use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use opendal::{Buffer, Metadata, Operator};
 
 use crate::{
@@ -496,10 +503,8 @@ impl Upload<'_> {
         buffer: Buffer,
     ) -> Result<(i32, String)> {
         let _permit = self.http.acquire().await;
-        // Convert to a contiguous ByteStream and drop the original OpenDAL Buffer
-        // before awaiting the upload so multi-chunk reads are not double-buffered.
-        let body = ByteStream::from(buffer.to_bytes());
-        drop(buffer);
+        let content_length =
+            i64::try_from(buffer.len()).map_err(|_| failure("part size exceeds i64::MAX"))?;
         let response = self
             .client
             .upload_part()
@@ -507,7 +512,8 @@ impl Upload<'_> {
             .key(self.key)
             .upload_id(&session.upload_id)
             .part_number(number)
-            .body(body)
+            .content_length(content_length)
+            .body(buffer_body(buffer))
             .send()
             .await
             .map_err(|e| s3_error("upload part", e))?;
@@ -551,6 +557,34 @@ impl Upload<'_> {
     }
 }
 
+struct BufferBody(Buffer);
+
+impl HttpBody for BufferBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(Iterator::next(&mut self.0).map(|chunk| Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.0.len() as u64)
+    }
+}
+
+fn buffer_body(buffer: Buffer) -> ByteStream {
+    ByteStream::new(SdkBody::retryable(move || {
+        SdkBody::from_body_1_x(BufferBody(buffer.clone()))
+    }))
+}
+
 fn can_schedule_read(
     reads_len: usize,
     ready_len: usize,
@@ -578,7 +612,13 @@ fn s3_error<E: ProvideErrorMetadata, R>(operation: &str, err: SdkError<E, R>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::can_schedule_read;
+    use std::pin::Pin;
+
+    use bytes::Bytes;
+    use http_body::Body as HttpBody;
+    use opendal::Buffer;
+
+    use super::{buffer_body, can_schedule_read};
 
     #[test]
     fn pipeline_respects_read_concurrency_and_prefetch_bounds() {
@@ -603,5 +643,28 @@ mod tests {
         // High-BDP WAN config: read=8, prefetch=8, write=8 -> max 16 parts total.
         assert!(can_schedule_read(7, 0, 8, 8, 8, 8));
         assert!(!can_schedule_read(8, 0, 8, 8, 8, 8));
+    }
+
+    #[tokio::test]
+    async fn buffer_body_streams_zero_copy_and_is_retryable() {
+        let c1 = Bytes::from(vec![1u8; 1024]);
+        let c2 = Bytes::from(vec![2u8; 2048]);
+        let ptrs = [c1.as_ptr(), c2.as_ptr()];
+
+        let body = buffer_body(Buffer::from(vec![c1, c2])).into_inner();
+        let retry = body.try_clone().expect("body must be retryable");
+
+        for mut attempt in [body, retry] {
+            assert_eq!(attempt.content_length(), Some(3072));
+            let mut got = Vec::new();
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut attempt).poll_frame(cx)).await
+            {
+                got.push(frame.unwrap().into_data().unwrap());
+            }
+            assert_eq!(got.len(), 2);
+            assert_eq!([got[0].as_ptr(), got[1].as_ptr()], ptrs);
+            assert_eq!([got[0].len(), got[1].len()], [1024, 2048]);
+        }
     }
 }
