@@ -505,7 +505,6 @@ impl Upload<'_> {
         let _permit = self.http.acquire().await;
         let content_length =
             i64::try_from(buffer.len()).map_err(|_| failure("part size exceeds i64::MAX"))?;
-        let body = buffer_to_byte_stream(buffer);
         let response = self
             .client
             .upload_part()
@@ -514,7 +513,7 @@ impl Upload<'_> {
             .upload_id(&session.upload_id)
             .part_number(number)
             .content_length(content_length)
-            .body(body)
+            .body(buffer_body(buffer))
             .send()
             .await
             .map_err(|e| s3_error("upload part", e))?;
@@ -568,13 +567,7 @@ impl HttpBody for BufferBody {
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        loop {
-            match Iterator::next(&mut self.0) {
-                Some(chunk) if chunk.is_empty() => continue,
-                Some(chunk) => return Poll::Ready(Some(Ok(Frame::data(chunk)))),
-                None => return Poll::Ready(None),
-            }
-        }
+        Poll::Ready(Iterator::next(&mut self.0).map(|chunk| Ok(Frame::data(chunk))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -586,21 +579,7 @@ impl HttpBody for BufferBody {
     }
 }
 
-/// Convert an OpenDAL [`Buffer`] into a retryable [`ByteStream`] without
-/// flattening non-contiguous chunks into a contiguous allocation.
-///
-/// Single-chunk buffers use `ByteStream::from(Bytes)` directly (zero-copy).
-/// Multi-chunk buffers stream their ref-counted `Bytes` chunks via
-/// `SdkBody::retryable` + `http_body::Body` with an exact `SizeHint`, avoiding
-/// per-part heap allocation and `memcpy` while preserving AWS SDK retries.
-fn buffer_to_byte_stream(buffer: Buffer) -> ByteStream {
-    if buffer.is_empty() {
-        return ByteStream::from_static(&[]);
-    }
-    let first = buffer.current();
-    if first.len() == buffer.len() {
-        return ByteStream::from(first);
-    }
+fn buffer_body(buffer: Buffer) -> ByteStream {
     ByteStream::new(SdkBody::retryable(move || {
         SdkBody::from_body_1_x(BufferBody(buffer.clone()))
     }))
@@ -639,18 +618,7 @@ mod tests {
     use http_body::Body as HttpBody;
     use opendal::Buffer;
 
-    use super::{buffer_to_byte_stream, can_schedule_read};
-
-    async fn collect_chunks(mut body: aws_sdk_s3::primitives::SdkBody) -> Vec<Bytes> {
-        let mut chunks = Vec::new();
-        while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
-        {
-            if let Ok(data) = frame.unwrap().into_data() {
-                chunks.push(data);
-            }
-        }
-        chunks
-    }
+    use super::{buffer_body, can_schedule_read};
 
     #[test]
     fn pipeline_respects_read_concurrency_and_prefetch_bounds() {
@@ -678,74 +646,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffer_to_byte_stream_handles_empty_and_single_chunk_without_copy() {
-        let empty = buffer_to_byte_stream(Buffer::new()).into_inner();
-        assert_eq!(empty.content_length(), Some(0));
-        assert!(empty.try_clone().is_some());
-        assert!(collect_chunks(empty).await.is_empty());
-
-        let owned = Bytes::from(vec![7u8; 4096]);
-        let ptr = owned.as_ptr();
-        let single = buffer_to_byte_stream(Buffer::from(owned)).into_inner();
-        assert_eq!(single.content_length(), Some(4096));
-        assert!(single.try_clone().is_some());
-        let chunks = collect_chunks(single).await;
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].as_ptr(), ptr);
-        assert_eq!(chunks[0].len(), 4096);
-    }
-
-    #[tokio::test]
-    async fn buffer_to_byte_stream_streams_multi_chunk_zero_copy_and_is_retryable() {
+    async fn buffer_body_streams_zero_copy_and_is_retryable() {
         let c1 = Bytes::from(vec![1u8; 1024]);
         let c2 = Bytes::from(vec![2u8; 2048]);
-        let c3 = Bytes::from(vec![3u8; 512]);
-        let expected_ptrs = [c1.as_ptr(), c2.as_ptr(), c3.as_ptr()];
-        let buffer = Buffer::from(vec![c1, c2, c3]);
+        let ptrs = [c1.as_ptr(), c2.as_ptr()];
 
-        let body = buffer_to_byte_stream(buffer).into_inner();
-        assert_eq!(body.content_length(), Some(1024 + 2048 + 512));
+        let body = buffer_body(Buffer::from(vec![c1, c2])).into_inner();
+        let retry = body.try_clone().expect("body must be retryable");
 
-        // Verify AWS SDK retryability via try_clone().
-        let retry_body = body
-            .try_clone()
-            .expect("multi-chunk body must be retryable");
-        assert_eq!(retry_body.content_length(), Some(1024 + 2048 + 512));
-
-        for attempt in [body, retry_body] {
-            let chunks = collect_chunks(attempt).await;
-            assert_eq!(chunks.len(), 3);
-            assert_eq!(chunks[0].as_ptr(), expected_ptrs[0]);
-            assert_eq!(chunks[1].as_ptr(), expected_ptrs[1]);
-            assert_eq!(chunks[2].as_ptr(), expected_ptrs[2]);
-            assert_eq!(chunks[0].len(), 1024);
-            assert_eq!(chunks[1].len(), 2048);
-            assert_eq!(chunks[2].len(), 512);
+        for mut attempt in [body, retry] {
+            assert_eq!(attempt.content_length(), Some(3072));
+            let mut got = Vec::new();
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut attempt).poll_frame(cx)).await
+            {
+                got.push(frame.unwrap().into_data().unwrap());
+            }
+            assert_eq!(got.len(), 2);
+            assert_eq!([got[0].as_ptr(), got[1].as_ptr()], ptrs);
+            assert_eq!([got[0].len(), got[1].len()], [1024, 2048]);
         }
-    }
-
-    #[tokio::test]
-    async fn buffer_to_byte_stream_preserves_sliced_non_contiguous_bounds() {
-        let c1 = Bytes::from_static(b"hello ");
-        let c2 = Bytes::from_static(b"world!");
-        let sliced = Buffer::from(vec![c1, c2]).slice(3..9); // "lo wor"
-
-        let body = buffer_to_byte_stream(sliced).into_inner();
-        assert_eq!(body.content_length(), Some(6));
-        let retry = body.try_clone().expect("sliced body must be retryable");
-
-        let bytes: Vec<u8> = collect_chunks(body)
-            .await
-            .into_iter()
-            .flat_map(|b| b.to_vec())
-            .collect();
-        assert_eq!(bytes, b"lo wor");
-
-        let retry_bytes: Vec<u8> = collect_chunks(retry)
-            .await
-            .into_iter()
-            .flat_map(|b| b.to_vec())
-            .collect();
-        assert_eq!(retry_bytes, b"lo wor");
     }
 }

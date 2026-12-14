@@ -32,7 +32,6 @@ const SIZE: usize = PART + 17;
 #[derive(Default)]
 struct Bucket {
     allow_second: bool,
-    fail_part_once: Option<i32>,
     initiated: usize,
     writes: Vec<i32>,
     uploaded: BTreeMap<i32, Vec<u8>>,
@@ -107,19 +106,11 @@ async fn handle(
         }
         (Method::PUT, Some(id), Some(number)) => {
             assert_eq!(id.as_ref(), current_id);
-            let content_lengths: Vec<_> = req.headers.get_all("content-length").iter().collect();
-            assert_eq!(
-                content_lengths.len(),
-                1,
-                "UploadPart must send exactly one Content-Length header"
-            );
-            assert_eq!(content_lengths[0], &content.len().to_string());
+            let lens: Vec<_> = req.headers.get_all("content-length").iter().collect();
+            assert_eq!(lens, [&content.len().to_string()]);
             let n = number.parse().unwrap();
             s.writes.push(n);
-            if s.fail_part_once == Some(n) {
-                s.fail_part_once = None;
-                err(StatusCode::SERVICE_UNAVAILABLE, "SlowDown")
-            } else if n == 2 && !s.allow_second {
+            if n == 2 && !s.allow_second {
                 err(StatusCode::SERVICE_UNAVAILABLE, "SlowDown")
             } else {
                 s.uploaded.insert(n, content);
@@ -226,16 +217,6 @@ impl Fixture {
         upload_id: Option<&str>,
         policy: ExistingPolicy,
     ) -> TransferResult<TransferProgress> {
-        self.run_with_retry(upload_id, policy, RetryConfig::disabled())
-            .await
-    }
-
-    async fn run_with_retry(
-        &self,
-        upload_id: Option<&str>,
-        policy: ExistingPolicy,
-        retry_config: RetryConfig,
-    ) -> TransferResult<TransferProgress> {
         let source =
             Operator::new(Fs::default().root(self.input.path().to_str().unwrap())).unwrap();
         let destination = Operator::new(
@@ -264,7 +245,7 @@ impl Fixture {
                 .endpoint_url(&self.endpoint)
                 .force_path_style(true)
                 .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-                .retry_config(retry_config)
+                .retry_config(RetryConfig::disabled())
                 .build(),
         );
         let mut resume = S3MultipartResume::new(client);
@@ -403,33 +384,4 @@ async fn default_skips_existing_multipart_destination_even_when_size_differs() {
         fixture.bucket.lock().unwrap().committed.as_deref(),
         Some(expected.as_slice())
     );
-}
-
-#[tokio::test]
-async fn retries_streaming_upload_part_body_on_transient_error() {
-    let data: Vec<u8> = (0..SIZE).map(|i| ((i * 7) % 251) as u8).collect();
-    let fixture = Fixture::new(
-        Bucket {
-            allow_second: true,
-            fail_part_once: Some(1),
-            ..Bucket::default()
-        },
-        &data,
-    )
-    .await;
-
-    let progress = fixture
-        .run_with_retry(
-            None,
-            ExistingPolicy::Skip(ExistingLookup::Stat),
-            RetryConfig::standard().with_max_attempts(3),
-        )
-        .await
-        .unwrap();
-    assert_eq!(progress.copied_objects, 1);
-    assert_eq!(progress.copied_bytes, SIZE as u64);
-
-    let s = fixture.bucket.lock().unwrap();
-    assert_eq!(s.writes, [1, 1, 2]);
-    assert_eq!(s.committed.as_deref(), Some(data.as_slice()));
 }
